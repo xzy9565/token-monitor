@@ -536,6 +536,17 @@ impl App {
         self.refresh_active_modal();
     }
 
+    /// The ledger is on screen in its own tab, and on Limits while the pane is tall enough for
+    /// the velocity panel. Its buckets are fixed when a scan lands, so a panel left unscanned
+    /// showed a day-old "Today" of 0; a pane too short for it isn't worth a ~5 CPU-s scan.
+    fn ledger_on_screen(&self, height: u16) -> bool {
+        match self.view {
+            View::Consumption => true,
+            View::Limits => velocity_panel_fits(height, self.visible_providers().len()),
+            View::Settings => false,
+        }
+    }
+
     fn set_consumption_cached(
         &mut self,
         report: Arc<usage::ConsumptionReport>,
@@ -3073,6 +3084,12 @@ fn colored_meter(percent: f64, width: usize, color: Color) -> Vec<Span<'static>>
     ]
 }
 
+/// The Limits tab shows its TOKEN CONSUMPTION & VELOCITY panel under 1–18 provider rows, and
+/// only in a tall pane.
+fn velocity_panel_fits(height: u16, rows: usize) -> bool {
+    height >= 28 && (1..=18).contains(&rows)
+}
+
 fn local_today_str() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
@@ -5084,7 +5101,7 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
     }
 
     // Section 3: Live Token Velocity & Daily Burn (Adaptive Bottom Panel for Tall/Fullscreen Panes)
-    if height >= 28 && (subscriptions.len() + wallets.len()) <= 18 {
+    if velocity_panel_fits(height, subscriptions.len() + wallets.len()) {
         if let Some(report) = &app.consumption {
             lines.push(Line::from(""));
             let banner_text = if width >= 120 {
@@ -6115,9 +6132,9 @@ async fn run_interactive(args: &Args, mut app: App) -> io::Result<()> {
                 changed = true;
             }
             if args.live
-                && app.view == View::Consumption
                 && !usage_in_flight
                 && Instant::now() >= next_usage_refresh
+                && app.ledger_on_screen(terminal.size()?.height)
             {
                 usage_in_flight = true;
                 app.usage_busy = true;
@@ -6348,6 +6365,18 @@ mod tests {
         );
         app.handle_key(key('t'));
         assert!(app.usage_refresh_requested, "t into the ledger rescans it");
+    }
+
+    #[test]
+    fn the_ledger_rescans_while_the_limits_velocity_panel_is_on_screen() {
+        let mut app = App::new(true, false);
+        assert!(app.view == View::Limits);
+        assert!(app.ledger_on_screen(54), "a tall pane shows the panel, whose Today must stay current");
+        assert!(!app.ledger_on_screen(27), "a short pane hides the panel, so skip the scan");
+        app.view = View::Consumption;
+        assert!(app.ledger_on_screen(27));
+        app.view = View::Settings;
+        assert!(!app.ledger_on_screen(54));
     }
 
     #[test]
