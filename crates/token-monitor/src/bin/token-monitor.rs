@@ -437,7 +437,7 @@ impl CachedLedger {
             if in_d7 { add_bucket(&mut d7_b); }
             if in_d30 { add_bucket(&mut d30_b); }
 
-            let client_norm = normalize_client_id(&record.client);
+            let client_norm = ledger_source(record);
             let win_mask = [in_today, in_h24, in_d7, in_d30, true];
 
             for (w_idx, &is_in) in win_mask.iter().enumerate() {
@@ -607,7 +607,7 @@ impl App {
             win_tokens.add_assign(&rec.tokens);
             let val = report.quotes.as_ref().and_then(|q| q.get(idx)).and_then(|q| q.value_usd).unwrap_or_else(|| pricing.quote(rec).value_usd.unwrap_or(0.0));
             win_usd += val;
-            let c_norm = normalize_client_id(&rec.client);
+            let c_norm = ledger_source(rec);
             let c_entry = client_map.entry(c_norm.clone()).or_insert_with(|| (0, 0.0, 0, HashMap::new()));
             c_entry.0 += rec.tokens.reported_total_without_reasoning();
             c_entry.1 += val;
@@ -676,7 +676,7 @@ impl App {
             if !record_in_window(rec, cur_window, now_ms, &today_str) {
                 continue;
             }
-            if normalize_client_id(&rec.client) == target_client {
+            if ledger_source(rec) == target_client {
                 let entry = client_models.entry(rec.model_id.clone()).or_insert((0, 0.0, 0));
                 entry.0 += rec.tokens.reported_total_without_reasoning();
                 let val = report.quotes.as_ref().and_then(|q| q.get(idx)).and_then(|q| q.value_usd).unwrap_or_else(|| pricing.quote(rec).value_usd.unwrap_or(0.0));
@@ -719,7 +719,7 @@ impl App {
                 continue;
             }
             if rec.model_id == target_model {
-                let c_norm = normalize_client_id(&rec.client);
+                let c_norm = ledger_source(rec);
                 let entry = model_clients.entry(c_norm).or_insert((0, 0.0, 0));
                 entry.0 += rec.tokens.reported_total_without_reasoning();
                 let val = report.quotes.as_ref().and_then(|q| q.get(idx)).and_then(|q| q.value_usd).unwrap_or_else(|| pricing.quote(rec).value_usd.unwrap_or(0.0));
@@ -2992,6 +2992,22 @@ fn normalize_client_id(client: &str) -> String {
     }
 }
 
+/// The subscription that paid for a ledger row. OpenCode runs on whichever subscription its
+/// provider names (OpenCode Go, OpenDesign Go, Copilot), so its rows go to that subscription.
+/// Every other client bills its own plan, whichever vendor's model the row names: Cursor and
+/// Command Code rows carry the model's vendor as their provider.
+fn ledger_source(record: &usage::UsageRecord) -> String {
+    if record.client != "opencode" {
+        return normalize_client_id(&record.client);
+    }
+    match record.provider_id.as_str() {
+        "opencode_go" => "OpenCode Go".to_owned(),
+        "opendesign_go" => "OpenDesign Go".to_owned(),
+        "github_copilot" => "Copilot".to_owned(),
+        other => normalize_client_id(other),
+    }
+}
+
 /// `antigravity-cli (xzy9565@gmail.com)` → `antigravity-cli (x…65)`, masked cleanly.
 // ponytail: always masked, even with --show-account; thread `show_account` in if that's wanted.
 fn mask_client_email(client: &str) -> String {
@@ -3062,6 +3078,10 @@ fn client_brand_color(client: &str) -> Color {
         Color::Rgb(210, 215, 225) // xAI Silver #D2D7E1
     } else if s.contains("commandcode") || s.contains("command-code") || s.contains("command_code") || s.contains("command code") {
         Color::Rgb(245, 175, 45)  // Command Code Gold #F5AF2D
+    } else if s.contains("opendesign") {
+        provider_brand_color("opendesign")
+    } else if s.contains("copilot") {
+        provider_brand_color("copilot")
     } else if s.contains("opencode") {
         Color::Rgb(118, 153, 254) // OpenCode v2 Periwinkle Blue #7699FE
     } else if s.contains("modal") {
@@ -3223,7 +3243,7 @@ fn consumption_rows(
         if !record_in_window(record, window, now_ms, &today_str) {
             continue;
         }
-        let client_norm = normalize_client_id(&record.client);
+        let client_norm = ledger_source(record);
         if !q.is_empty() {
             let m1 = client_norm.to_ascii_lowercase().contains(&q);
             let m2 = record.model_id.to_ascii_lowercase().contains(&q);
@@ -3370,7 +3390,7 @@ fn model_consumption_rows(
         if !record_in_window(record, window, now_ms, &today_str) {
             continue;
         }
-        let client_norm = normalize_client_id(&record.client);
+        let client_norm = ledger_source(record);
         if !q.is_empty() {
             let m1 = record.model_id.to_ascii_lowercase().contains(&q);
             let m2 = client_norm.to_ascii_lowercase().contains(&q);
@@ -3611,7 +3631,7 @@ fn consumption_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     }
 
     lines.push(Line::from(""));
-    let banner_rows = format!("── PER-CLIENT & SUBSCRIPTION BREAKDOWN [WINDOW: {}] ── [w] Switch Window ", app.ledger_window.label());
+    let banner_rows = format!("── PER-SUBSCRIPTION BREAKDOWN [WINDOW: {}] ── [w] Switch Window ", app.ledger_window.label());
     let banner_rows_pad = (width as usize).saturating_sub(str_width(&banner_rows));
     lines.push(Line::from(vec![
         Span::styled(banner_rows, Style::default().fg(GREY).add_modifier(Modifier::BOLD)),
@@ -3739,7 +3759,7 @@ fn consumption_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     lines.push(Line::from(vec![
         Span::styled(fit("MODEL", m_label_w), Style::default().fg(GREY)),
         Span::raw("  "),
-        Span::styled(fit("HARNESS", harness_w), Style::default().fg(GREY)),
+        Span::styled(fit("SUBSCRIPTION", harness_w), Style::default().fg(GREY)),
         Span::raw("  "),
         Span::styled(fit("TOKENS", token_width), Style::default().fg(GREY)),
         Span::raw("  "),
@@ -5291,7 +5311,7 @@ fn print_usage(
         println!();
         println!(
             "{:<28} {:>10} {:>12} {:>10} {:>6}",
-            "SUBSCRIPTION / CLIENT", "TOKENS", "API-EQ", "PRICED", "ROWS"
+            "SUBSCRIPTION", "TOKENS", "API-EQ", "PRICED", "ROWS"
         );
         println!("{}", "-".repeat(70));
         for row in &rows {
@@ -5678,10 +5698,10 @@ fn modal_lines(modal: &DetailModal, width: u16) -> Vec<Line<'static>> {
             ]));
             lines.push(Line::from(""));
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled("CLIENT / HARNESS & SUB-MODEL HIERARCHY (PARENT ➔ CHILDREN):", Style::default().fg(GREY).add_modifier(Modifier::BOLD))));
+            lines.push(Line::from(Span::styled("SUBSCRIPTION & SUB-MODEL HIERARCHY (PARENT ➔ CHILDREN):", Style::default().fg(GREY).add_modifier(Modifier::BOLD))));
             let client_hier_w = max_w.saturating_sub(44).clamp(32, 42);
             lines.push(Line::from(vec![
-                Span::styled(fit("CLIENT / SUB-MODEL", client_hier_w), Style::default().fg(GREY)),
+                Span::styled(fit("SUBSCRIPTION / SUB-MODEL", client_hier_w), Style::default().fg(GREY)),
                 Span::raw("  "),
                 Span::styled(fit("TOKENS", 12), Style::default().fg(GREY)),
                 Span::raw("  "),
@@ -5727,13 +5747,13 @@ fn modal_lines(modal: &DetailModal, width: u16) -> Vec<Line<'static>> {
             }
             if !models.is_empty() {
                 lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled("TOP MODELS IN THIS WINDOW (WITH PARENT HARNESS):", Style::default().fg(GREY).add_modifier(Modifier::BOLD))));
+                lines.push(Line::from(Span::styled("TOP MODELS IN THIS WINDOW (WITH SUBSCRIPTION):", Style::default().fg(GREY).add_modifier(Modifier::BOLD))));
                 let model_col_w = if max_w >= 105 { 28 } else { 24 };
                 let parent_col_w = max_w.saturating_sub(model_col_w + 38).clamp(18, 30);
                 lines.push(Line::from(vec![
                     Span::styled(fit("MODEL", model_col_w), Style::default().fg(GREY)),
                     Span::raw("  "),
-                    Span::styled(fit("PARENT HARNESS", parent_col_w), Style::default().fg(GREY)),
+                    Span::styled(fit("SUBSCRIPTION", parent_col_w), Style::default().fg(GREY)),
                     Span::raw("  "),
                     Span::styled(fit("TOKENS", 12), Style::default().fg(GREY)),
                     Span::raw("  "),
@@ -5779,7 +5799,7 @@ fn modal_lines(modal: &DetailModal, width: u16) -> Vec<Line<'static>> {
             };
             let brand = client_brand_color(client);
             lines.push(Line::from(vec![
-                Span::styled(format!("CLIENT / HARNESS: {} ", client.to_uppercase()), Style::default().fg(brand).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("SUBSCRIPTION: {} ", client.to_uppercase()), Style::default().fg(brand).add_modifier(Modifier::BOLD)),
                 Span::raw(" · "),
                 Span::styled(format_tokens(grand), Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
                 Span::styled(format!(" tokens ({})", window.label()), Style::default().fg(GREY)),
@@ -5802,7 +5822,7 @@ fn modal_lines(modal: &DetailModal, width: u16) -> Vec<Line<'static>> {
                 Span::styled(format_tokens(tokens.reasoning), Style::default().fg(Color::White)),
             ]));
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled("MODELS CALLED BY THIS CLIENT:", Style::default().fg(GREY).add_modifier(Modifier::BOLD))));
+            lines.push(Line::from(Span::styled("MODELS BILLED TO THIS SUBSCRIPTION:", Style::default().fg(GREY).add_modifier(Modifier::BOLD))));
             let model_col_w = max_w.saturating_sub(44).clamp(28, 40);
             lines.push(Line::from(vec![
                 Span::styled(fit("MODEL", model_col_w), Style::default().fg(GREY)),
@@ -5869,10 +5889,10 @@ fn modal_lines(modal: &DetailModal, width: u16) -> Vec<Line<'static>> {
                 Span::styled(format_tokens(tokens.reasoning), Style::default().fg(Color::White)),
             ]));
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled("CLIENTS / HARNESSES INVOKING THIS MODEL:", Style::default().fg(GREY).add_modifier(Modifier::BOLD))));
+            lines.push(Line::from(Span::styled("SUBSCRIPTIONS BILLED FOR THIS MODEL:", Style::default().fg(GREY).add_modifier(Modifier::BOLD))));
             let client_w = max_w.saturating_sub(38).clamp(24, 34);
             lines.push(Line::from(vec![
-                Span::styled(fit("CLIENT", client_w), Style::default().fg(GREY)),
+                Span::styled(fit("SUBSCRIPTION", client_w), Style::default().fg(GREY)),
                 Span::raw("  "),
                 Span::styled(fit("TOKENS", 12), Style::default().fg(GREY)),
                 Span::raw("  "),
@@ -6453,7 +6473,7 @@ mod tests {
             .snapshot
             .records
             .iter()
-            .find(|r| normalize_client_id(&r.client) == opened_client)
+            .find(|r| ledger_source(r) == opened_client)
             .unwrap()
             .clone();
         new_record.tokens.input = 10_000_000;
@@ -6604,11 +6624,11 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let m_lines = modal_lines(&app.modal, 100);
         let m_text = m_lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
-        assert!(m_text.contains("CLIENT / HARNESS & SUB-MODEL HIERARCHY"));
+        assert!(m_text.contains("SUBSCRIPTION & SUB-MODEL HIERARCHY"));
         assert!(m_text.contains("▼ "));
         assert!(m_text.contains("└─ "));
         assert!(m_text.contains("TOP MODELS IN THIS WINDOW"));
-        assert!(m_text.contains("PARENT HARNESS"));
+        assert!(m_text.contains("(WITH SUBSCRIPTION)"));
 
         // Test modal scrolling with j / k
         assert_eq!(app.modal_scroll, 0);
@@ -6626,10 +6646,10 @@ mod tests {
         assert_eq!(app.modal, DetailModal::None);
         assert_eq!(app.modal_scroll, 0);
 
-        // Verify main ledger view has HARNESS column in TOP MODEL MIX
+        // Verify main ledger view has a SUBSCRIPTION column in TOP MODEL MIX
         let c_lines = consumption_lines(&app, 120);
         let c_text = c_lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
-        assert!(c_text.contains("HARNESS"), "Main screen must have HARNESS column");
+        assert!(c_text.contains("SUBSCRIPTION"), "Main screen must have SUBSCRIPTION column");
 
         // Refresh indicator test
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
@@ -6836,6 +6856,32 @@ mod tests {
         assert!(text.contains("★ 3 rate limit reset credits available (earliest expires in 6d 8h · Sep 20)"));
         assert!(text.contains("Credit #1: expires in 6d 8h (2026-09-20 22:29 UTC) — Full reset (Weekly + 5 hr)"));
         assert!(text.contains("Credit #2: expires in 19d 11h (2026-10-04 01:51 UTC) — Full reset (Weekly + 5 hr)"));
+    }
+
+    #[test]
+    fn ledger_rows_go_to_the_subscription_that_paid_for_them() {
+        let source = |client: &str, provider: &str| {
+            ledger_source(&usage::UsageRecord {
+                client: client.into(),
+                model_id: "m".into(),
+                provider_id: provider.into(),
+                session_id: "s".into(),
+                date: "2026-11-30".into(),
+                timestamp: 0,
+                tokens: usage::UsageTokens::default(),
+                message_count: 1,
+                reported_cost_micros: None,
+                dedup_id: None,
+            })
+        };
+        // OpenCode runs on several subscriptions; each gets its own row.
+        assert_eq!(source("opencode", "opendesign_go"), "OpenDesign Go");
+        assert_eq!(source("opencode", "opencode_go"), "OpenCode Go");
+        assert_eq!(source("opencode", "github_copilot"), "Copilot");
+        // Every other client bills its own plan, whichever vendor's model a row names.
+        assert_eq!(source("cursor", "xai"), "Cursor");
+        assert_eq!(source("commandcode", "deepseek"), "Command Code");
+        assert_eq!(source("claude", "anthropic"), "Claude");
     }
 
     #[test]
