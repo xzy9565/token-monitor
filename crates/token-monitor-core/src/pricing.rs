@@ -153,7 +153,7 @@ impl PricingEngine {
             cache
                 .entry(key)
                 .or_insert_with(|| {
-                    let hints = canonical_provider_hints(&record.provider_id);
+                    let hints = canonical_provider_hints(&record.provider_id, &record.model_id);
                     let candidates = canonical_model_candidates(&record.model_id, &record.provider_id);
                     let mut fallback = None;
 
@@ -291,6 +291,7 @@ const FLAVOR_SUFFIXES: &[&str] = &[
     "-latest",
     "-fast",
     "-turbo",
+    "-eco", // OpenDesign's slower, cheaper tier of the same model
     "-xhigh",
     "-high",
     "-medium",
@@ -475,55 +476,36 @@ pub fn canonical_model_candidates(model: &str, provider: &str) -> Vec<String> {
     candidates
 }
 
-fn canonical_provider_hints<'a>(provider: &'a str) -> Vec<Option<&'a str>> {
-    let mut hints = Vec::new();
-    match provider {
-        "xiaomi" | "mimo" => {
-            hints.push(Some("xiaomi_mimo"));
-            hints.push(Some(provider));
-        }
-        "google" | "gemini" => {
-            hints.push(Some("gemini"));
-            hints.push(Some("google"));
-        }
-        "anthropic" | "claude" => {
-            hints.push(Some("anthropic"));
-            hints.push(Some("claude"));
-        }
-        "openai" | "codex" => {
-            hints.push(Some("openai"));
-            hints.push(Some("codex"));
-        }
-        "zhipu" | "zai" => {
-            hints.push(Some("zhipu"));
-            hints.push(Some("zai"));
-        }
-        "moonshot" | "kimi" => {
-            hints.push(Some("moonshot"));
-            hints.push(Some("kimi"));
-        }
-        "qwen" | "alibaba" | "dashscope" => {
-            hints.push(Some("dashscope"));
-            hints.push(Some("alibaba"));
-            hints.push(Some("qwen"));
-        }
-        "deepseek" => {
-            hints.push(Some("deepseek"));
-        }
-        "xai" | "grok" => {
-            hints.push(Some("xai"));
-            hints.push(Some("grok"));
-        }
-        "meta" | "llama" => {
-            hints.push(Some("meta"));
-            hints.push(Some("llama"));
-        }
-        _ => {
-            hints.push(Some(provider));
-        }
-    }
+/// Provider ids to look a price up under, then no provider at all. A provider that is no model
+/// vendor, such as a gateway reselling other vendors' models under its own id (OpenDesign Go,
+/// OpenCode Go), also tries the vendor the model is named after: `deepseek` for
+/// `deepseek-v4.1-flash`, which no list prices without its vendor.
+fn canonical_provider_hints<'a>(provider: &'a str, model: &'a str) -> Vec<Option<&'a str>> {
+    let mut hints = vendor_hints(provider).unwrap_or_else(|| {
+        let named = model.rsplit('/').next().unwrap_or(model).split('-').next().unwrap_or(model);
+        let mut hints = vec![Some(provider)];
+        hints.extend(vendor_hints(named).unwrap_or_default());
+        hints
+    });
     hints.push(None);
     hints
+}
+
+/// The provider ids a model vendor's prices are listed under; `None` for any other provider.
+fn vendor_hints(id: &str) -> Option<Vec<Option<&str>>> {
+    Some(match id {
+        "xiaomi" | "mimo" => vec![Some("xiaomi_mimo"), Some(id)],
+        "google" | "gemini" => vec![Some("gemini"), Some("google")],
+        "anthropic" | "claude" => vec![Some("anthropic"), Some("claude")],
+        "openai" | "codex" => vec![Some("openai"), Some("codex")],
+        "zhipu" | "zai" => vec![Some("zhipu"), Some("zai")],
+        "moonshot" | "kimi" => vec![Some("moonshot"), Some("kimi")],
+        "qwen" | "alibaba" | "dashscope" => vec![Some("dashscope"), Some("alibaba"), Some("qwen")],
+        "deepseek" => vec![Some("deepseek")],
+        "xai" | "grok" => vec![Some("xai"), Some("grok")],
+        "meta" | "llama" => vec![Some("meta"), Some("llama")],
+        _ => return None,
+    })
 }
 
 /// Only an exact, agreed, submission-safe model match becomes a dollar amount.
@@ -1065,6 +1047,29 @@ mod tests {
         // Total = 0.435 + 0.087 + 0.0072 = $0.5292
         let val = quote.value_usd.unwrap();
         assert!((val - 0.5292).abs() < 1e-4, "Expected ~$0.5292, got ${val}");
+    }
+
+    #[test]
+    fn a_gateway_row_is_priced_at_its_model_vendors_list_price() {
+        let flash = tokscale_core::pricing::ModelPricing {
+            input_cost_per_token: Some(0.14e-6),
+            output_cost_per_token: Some(0.28e-6),
+            ..Default::default()
+        };
+        let openrouter = HashMap::from([("deepseek/deepseek-v4.1-flash".to_owned(), flash)]);
+        let engine = PricingEngine::from_datasets(HashMap::new(), openrouter);
+        let mut rec = record("opencode", "deepseek-v4.1-flash");
+        rec.provider_id = "opendesign_go".into();
+        rec.tokens = UsageTokens { input: 1_000_000, ..Default::default() };
+        let quote = engine.quote(&rec);
+        assert_eq!(quote.status, PricingStatus::Exact, "{:?}", quote.warnings);
+        assert!((quote.value_usd.unwrap() - 0.14).abs() < 1e-9);
+
+        // OpenDesign's slower Eco tier serves the same model: its price, flagged as borrowed.
+        rec.model_id = "deepseek-v4.1-flash-eco".into();
+        let quote = engine.quote(&rec);
+        assert_eq!(quote.status, PricingStatus::Partial, "{:?}", quote.warnings);
+        assert!((quote.value_usd.unwrap() - 0.14).abs() < 1e-9);
     }
 }
 
