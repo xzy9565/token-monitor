@@ -4951,6 +4951,34 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
             };
             row.push(format_matrix_status(provider, status_override, cols.status, is_burn_first, is_dimmed));
             lines.push(Line::from(row));
+
+            // A cap on one model only (Claude's Fable share of the week) gets a sub-row: the plan
+            // stays usable when it runs out, so it can't stand in for the row's 7d.
+            for w in provider.windows.iter().filter(|w| w.model_only()) {
+                let capped = w.effectively_exhausted()
+                    || w.remaining_percent.is_some_and(|p| p <= EFFECTIVE_EXHAUSTION_PERCENT || p.round() <= 0.0);
+                let dim = is_dimmed || capped;
+                let name_style = if dim {
+                    Style::default().fg(DIM_GREY)
+                } else {
+                    Style::default().fg(brand).add_modifier(Modifier::BOLD)
+                };
+                let name = format!("└─ {}", w.label.trim_end_matches(" 7d"));
+                let mut sub = vec![
+                    Span::raw("  "),
+                    Span::styled(fit(&name, cols.provider.saturating_sub(2)), name_style),
+                    Span::raw("  "),
+                ];
+                sub.extend(format_quota_cell(None, cols.bar_width, cols.session, brand, dim));
+                sub.push(Span::raw("  "));
+                sub.extend(format_quota_cell(Some(w), cols.bar_width, cols.cycle, brand, dim));
+                sub.push(Span::raw("  "));
+                sub.extend(format_dual_reset(None, Some(w), cols.reset, now_ms, dim));
+                sub.push(Span::raw("  "));
+                let stat = if capped { ("weekly cap", DIM_GREY) } else { ("ready", GREEN) };
+                sub.push(format_matrix_status(provider, Some(stat), cols.status, false, dim));
+                lines.push(Line::from(sub));
+            }
         }
     }
 
@@ -6737,6 +6765,45 @@ mod tests {
         assert!(text.contains("Claude"));
         assert!(text.contains("Antigravity"));
         assert!(text.contains("BURN VELOCITY"));
+    }
+
+    #[test]
+    fn claude_row_shows_fables_week_as_a_sub_row() {
+        let mut app = App::new(true, false);
+        let window = |label: &str, kind, remaining| LimitWindow {
+            currency: None,
+            estimated: false,
+            kind,
+            label: label.into(),
+            metric: WindowMetric::Quota,
+            remaining_amount: None,
+            remaining_percent: Some(remaining),
+            reset_text: None,
+            resets_at_ms: Some(500_000_000),
+        };
+        app.providers = vec![ProviderSnapshot {
+            account_key: "claude:x".into(),
+            account_label: "x@example.com".into(),
+            availability: Availability::Available,
+            collected_at_ms: 1000,
+            diagnostics: vec![],
+            hue: 209,
+            plan: "Max".into(),
+            provider_id: "claude".into(),
+            source: "web".into(),
+            source_health: SourceHealth::Connected,
+            windows: vec![
+                window("5h", WindowKind::Session, 30.0),
+                window("7d", WindowKind::Weekly, 65.0),
+                window("Fable only 7d", WindowKind::Weekly, 60.0),
+            ],
+        }];
+        let text = body_lines(&app, 160, 40).iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let row = lines.iter().position(|l| l.contains("Claude · Max")).expect("Claude row");
+        assert!(lines[row].contains("65.0%"), "the plan's 7d stays on the main row: {}", lines[row]);
+        assert!(lines[row + 1].contains("└─ Fable only"), "{text}");
+        assert!(lines[row + 1].contains("60.0%"), "{}", lines[row + 1]);
     }
 
     #[test]

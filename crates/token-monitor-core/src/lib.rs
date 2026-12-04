@@ -118,6 +118,12 @@ pub struct LimitWindow {
 }
 
 impl LimitWindow {
+    /// A weekly cap on one model only, such as Claude's Fable share of the week ("Fable only 7d").
+    /// Spending it leaves the plan usable, so it never caps its provider or ranks it in Burn First.
+    pub fn model_only(&self) -> bool {
+        self.label.ends_with(" only 7d")
+    }
+
     pub fn effectively_exhausted(&self) -> bool {
         if self.remaining_amount.is_some_and(|amount| {
             self.metric.is_credit() && (amount <= 0.0 || (amount * 100.0).round() <= 0.0)
@@ -243,9 +249,9 @@ impl ProviderSnapshot {
         } else if self.windows.iter().any(LimitWindow::is_spent_monthly_cap) {
             true
         } else if self.windows.iter().any(|w| !w.metric.is_credit()) {
-            self.windows
-                .iter()
-                .any(|w| !w.metric.is_credit() && w.kind.durable() && w.effectively_exhausted())
+            self.windows.iter().any(|w| {
+                !w.metric.is_credit() && w.kind.durable() && !w.model_only() && w.effectively_exhausted()
+            })
         } else {
             self.windows.iter().all(|w| w.effectively_exhausted())
         }
@@ -392,20 +398,21 @@ pub fn sort_burn_first(providers: &mut [ProviderSnapshot], now_ms: i64) {
 }
 
 /// AGY's Claude/GPT pool is about a tenth of its Gemini pool (2026-09-25 meters), so
-/// burn-first ranks an AGY account on its Gemini windows alone. Display still sees both pools.
+/// burn-first ranks an AGY account on its Gemini windows alone. A model-only cap (Claude's
+/// Fable week) never ranks its provider either. Display still sees every window.
 pub fn burn_view(provider: &ProviderSnapshot) -> Cow<'_, ProviderSnapshot> {
     let is_gemini = |w: &LimitWindow| {
         let l = w.label.to_ascii_lowercase();
         l.contains("gemini") && !l.contains("argon")
     };
-    if !provider.provider_id.eq_ignore_ascii_case("antigravity")
-        || !provider.windows.iter().any(is_gemini)
-    {
+    let agy = provider.provider_id.eq_ignore_ascii_case("antigravity")
+        && provider.windows.iter().any(is_gemini);
+    if !agy && !provider.windows.iter().any(LimitWindow::model_only) {
         return Cow::Borrowed(provider);
     }
-    let mut gemini = provider.clone();
-    gemini.windows.retain(is_gemini);
-    Cow::Owned(gemini)
+    let mut view = provider.clone();
+    view.windows.retain(|w| !w.model_only() && (!agy || is_gemini(w)));
+    Cow::Owned(view)
 }
 
 /// Merge a fresh collector pass over the last-good snapshot. A transient HTTP

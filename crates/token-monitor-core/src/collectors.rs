@@ -229,6 +229,7 @@ fn connected_snapshot(
         windows.iter().any(|window| {
             !window.metric.is_credit()
                 && window.kind.durable()
+                && !window.model_only()
                 && window.effectively_exhausted()
         })
     } else {
@@ -916,6 +917,36 @@ fn claude_remaining_window(label: &str, value: &Value) -> Option<LimitWindow> {
     })
 }
 
+/// The plan's 5h and 7d windows, each model's own weekly cap, and the spend cap.
+/// A `weekly_scoped` limit caps one model's share of the week: on Max, Fable may use half of it
+/// (`weekly_scoped_shares`), and its usage also counts toward the plan's 7d. Claude Code's /usage
+/// calls it the "Fable limit" (`seven_day_overage_included`), and a "Fable reset" credit clears it
+/// with the 5h window but leaves the plan's 7d alone.
+fn claude_windows(usage: &Value) -> Vec<LimitWindow> {
+    let mut windows: Vec<LimitWindow> = [
+        ("5h", ["five_hour", "fiveHour"].as_slice()),
+        ("7d", ["seven_day", "sevenDay"].as_slice()),
+    ]
+    .into_iter()
+    .filter_map(|(label, keys)| {
+        keys.iter()
+            .find_map(|key| usage.get(*key))
+            .and_then(|value| claude_remaining_window(label, value))
+    })
+    .collect();
+    let limits = usage.get("limits").and_then(Value::as_array).into_iter().flatten();
+    windows.extend(
+        limits
+            .filter(|limit| limit.get("kind").and_then(Value::as_str) == Some("weekly_scoped"))
+            .filter_map(|limit| {
+                let model = limit.pointer("/scope/model/display_name").and_then(Value::as_str)?;
+                claude_remaining_window(&format!("{model} only 7d"), limit)
+            }),
+    );
+    windows.extend(claude_spend_window(usage));
+    windows
+}
+
 fn claude_money(value: Option<&Value>) -> Option<(f64, Option<String>)> {
     let value = value?;
     let minor = number(
@@ -1062,22 +1093,7 @@ async fn collect_claude_web(
         cookie,
     )
     .await?;
-    let mut windows = vec![];
-    for (label, keys) in [
-        ("5h", ["five_hour", "fiveHour"].as_slice()),
-        ("7d", ["seven_day", "sevenDay"].as_slice()),
-    ] {
-        if let Some(value) = keys
-            .iter()
-            .find_map(|key| usage.get(*key))
-            .and_then(|value| claude_remaining_window(label, value))
-        {
-            windows.push(value);
-        }
-    }
-    if let Some(value) = claude_spend_window(&usage) {
-        windows.push(value);
-    }
+    let mut windows = claude_windows(&usage);
     let account = request_cookie_json(&client, "https://claude.ai/api/account", cookie)
         .await
         .unwrap_or(Value::Null);
@@ -1205,24 +1221,7 @@ pub async fn collect_claude(options: &CollectorOptions) -> Vec<ProviderSnapshot>
             )]
         }
     };
-    let mut windows = vec![];
-    if let Some(value) = usage
-        .get("five_hour")
-        .or_else(|| usage.get("fiveHour"))
-        .and_then(|value| claude_remaining_window("5h", value))
-    {
-        windows.push(value);
-    }
-    if let Some(value) = usage
-        .get("seven_day")
-        .or_else(|| usage.get("sevenDay"))
-        .and_then(|value| claude_remaining_window("7d", value))
-    {
-        windows.push(value);
-    }
-    if let Some(value) = claude_spend_window(&usage) {
-        windows.push(value);
-    }
+    let windows = claude_windows(&usage);
     let profile = profile_result.ok().unwrap_or(Value::Null);
     let account = profile.get("account").unwrap_or(&profile);
     let email = account
@@ -6234,6 +6233,31 @@ mod tests {
         assert_eq!(diags.len(), 2);
         assert!(diags[0].contains("★ 1 rate limit reset credit available (expires in 12d 0h · Oct 22)"));
         assert!(diags[1].contains("Credit #1: expires in 12d 0h (2026-10-22 16:00 UTC) · clears: Session (5h) · Weekly (7d) — Claude Opus 5.5 Launch: one usage-limit reset for Pro and Max"));
+    }
+
+    #[test]
+    fn claude_shows_fables_share_of_the_week_without_capping_the_plan() {
+        // Trimmed from claude.ai's usage response, 2026-12-03.
+        let usage = serde_json::json!({
+            "five_hour": {"utilization": 70.0, "resets_at": "2026-12-04T05:00:00+00:00"},
+            "seven_day": {"utilization": 35.0, "resets_at": "2026-12-10T05:00:00+00:00"},
+            "limits": [
+                {"kind": "session", "percent": 70, "resets_at": "2026-12-04T05:00:00+00:00", "scope": null},
+                {"kind": "weekly_all", "percent": 35, "resets_at": "2026-12-10T05:00:00+00:00", "scope": null},
+                {"kind": "weekly_scoped", "percent": 100, "resets_at": "2026-12-10T05:00:00+00:00",
+                 "scope": {"model": {"display_name": "Fable", "id": null}, "surface": null}}
+            ]
+        });
+        let windows = claude_windows(&usage);
+        let labels: Vec<_> = windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, ["5h", "7d", "Fable only 7d"]);
+        assert_eq!(windows[2].kind, WindowKind::Weekly);
+        assert_eq!(windows[2].remaining_percent, Some(0.0));
+        // Fable's week is spent but Opus and Sonnet still run: the plan is not capped.
+        let snapshot = connected_snapshot("claude", "k".into(), "a".into(), "Max".into(), "web", windows, 209);
+        assert_eq!(snapshot.availability, Availability::Available);
+        assert!(!snapshot.is_exhausted());
+        assert!(crate::burn_view(&snapshot).windows.iter().all(|w| !w.model_only()));
     }
 
     #[test]
