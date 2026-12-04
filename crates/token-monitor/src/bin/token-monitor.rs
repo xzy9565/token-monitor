@@ -4689,12 +4689,9 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
                 } else {
                     Style::default().fg(gemini_color).add_modifier(Modifier::BOLD)
                 };
+                // No model names in pool labels: they went stale with each model generation.
                 let g_branch = if has_argon || has_claude { "├─" } else { "└─" };
-                let g_pool_label = if cols.provider.saturating_sub(2) < 26 {
-                    format!("{g_branch} Gemini (Flash/Pro)")
-                } else {
-                    format!("{g_branch} Gemini Pool (Flash/Pro)")
-                };
+                let g_pool_label = format!("{g_branch} Gemini Pool");
                 let mut g_spans = vec![
                     Span::raw("  "),
                     Span::styled(fit(&g_pool_label, cols.provider.saturating_sub(2)), g_title_style),
@@ -4743,14 +4740,9 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
                 } else {
                     Style::default().fg(claude_color).add_modifier(Modifier::BOLD)
                 };
-                let c_pool_label = if cols.provider.saturating_sub(2) < 26 {
-                    "└─ Claude/GPT (Sonnet)"
-                } else {
-                    "└─ Claude/GPT Pool (Sonnet)"
-                };
                 let mut c_spans = vec![
                     Span::raw("  "),
-                    Span::styled(fit(c_pool_label, cols.provider.saturating_sub(2)), c_title_style),
+                    Span::styled(fit("└─ Claude/GPT Pool", cols.provider.saturating_sub(2)), c_title_style),
                     Span::raw("  "),
                 ];
                 c_spans.extend(format_quota_cell(claude_5h, cols.bar_width, cols.session, claude_color, c_dim));
@@ -6798,8 +6790,8 @@ mod tests {
         let app = App::new(true, false);
         let lines = body_lines(&app, 180, 40);
         let text = lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("Gemini Pool (Flash/Pro)"));
-        assert!(text.contains("Claude/GPT Pool (Sonnet)"));
+        assert!(text.contains("Gemini Pool"));
+        assert!(text.contains("Claude/GPT Pool"));
         assert!(text.contains("Modal · workspace-a"));
         assert!(text.contains("TOKEN CONSUMPTION & VELOCITY"));
         assert!(!text.contains("Modal · Modal"));
@@ -7392,8 +7384,8 @@ mod tests {
         let text5 = lines5.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
         assert!(text5.contains("3 pools active"));
         assert!(text5.contains("Gemini 4 (Argon 1M)"));
-        assert!(text5.contains("Flash/Pro"));
-        assert!(text5.contains("Sonnet"));
+        assert!(text5.contains("├─ Gemini Pool"));
+        assert!(text5.contains("└─ Claude/GPT Pool"));
     }
 
     #[test]

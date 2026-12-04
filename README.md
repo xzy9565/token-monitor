@@ -138,7 +138,7 @@ Run the compiled binary directly:
 | **Cursor** | Subscription / Agent | In-house Auto pool vs $20 API model cap, Grok Bot sandbox pool, local agent gatekeeper detection |
 | **Command Code** | Subscription | Go plan limits, 5h / 7d rolling windows |
 | **Codex (ChatGPT)** | Subscription | Plus/Team 5h window, 7d weekly ceiling, banked reset credits & expiration countdowns |
-| **Antigravity CLI** | Multi-Pool | Gemini Flash/Pro + Claude/GPT pool split, zero-config daemon discovery, multi-account support |
+| **Antigravity CLI** | Multi-Pool | Gemini + Claude/GPT pool split, zero-config daemon discovery, multi-account support |
 | **Grok (SuperGrok)** | Subscription | SuperGrok remaining quota percentages |
 | **GitHub Copilot** | Subscription | AI-credit balance in dollars (premium requests on older plans) and monthly reset; signs in through your `gh` login |
 | **OpenDesign** | Subscription | Coding Plan 5h + weekly windows (Go/Plus/Pro/Max); reads the login `npx -y @powerformer/vela-cli login` saves |
