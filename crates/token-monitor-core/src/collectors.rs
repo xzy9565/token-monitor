@@ -2083,6 +2083,7 @@ fn parse_claude_reset_credits(
     };
 
     struct ClaudeGrant {
+        resets_left: i64,
         label: Option<String>,
         ends_at: Option<chrono::DateTime<chrono::FixedOffset>>,
         clears: Vec<String>,
@@ -2136,6 +2137,7 @@ fn parse_claude_reset_credits(
                     .map(|k| match k {
                         "five_hour" | "session" => "Session (5h)".to_string(),
                         "seven_day" | "weekly" => "Weekly (7d)".to_string(),
+                        "seven_day_overage_included" => "Fable only (7d)".to_string(),
                         other => other.replace('_', " "),
                     })
                     .collect::<Vec<_>>()
@@ -2144,6 +2146,7 @@ fn parse_claude_reset_credits(
 
         total_resets += resets_left;
         valid_grants.push(ClaudeGrant {
+            resets_left,
             label,
             ends_at,
             clears,
@@ -2160,7 +2163,21 @@ fn parse_claude_reset_credits(
     valid_grants.sort_by_key(|g| g.ends_at);
 
     let mut diagnostics = Vec::new();
-    let s = if total_resets > 1 { "s" } else { "" };
+    // Only a credit that clears the plan's 7d lifts a weekly cap. A "Fable reset" clears the 5h
+    // window and Fable's own week. The status column shows this line's first number when the
+    // plan is capped, so that number counts the full credits alone.
+    let partial: i64 = valid_grants
+        .iter()
+        .filter(|g| !g.clears.is_empty() && !g.clears.iter().any(|c| c == "Weekly (7d)"))
+        .map(|g| g.resets_left)
+        .sum();
+    let full = total_resets - partial;
+    let s = |n: i64| if n > 1 { "s" } else { "" };
+    let head = match (full, partial) {
+        (_, 0) => format!("★ {full} rate limit reset credit{} available", s(full)),
+        (0, _) => format!("{partial} partial rate limit reset{} available", s(partial)),
+        _ => format!("★ {full} full rate limit reset credit{} available + {partial} partial", s(full)),
+    };
     let earliest_exp = valid_grants.iter().filter_map(|g| g.ends_at).next();
 
     if let Some(exp) = earliest_exp {
@@ -2168,11 +2185,9 @@ fn parse_claude_reset_credits(
         let cd = format_countdown(diff_sec);
         let date_str = exp.format("%b %-d").to_string();
         let qualifier = if total_resets > 1 { "earliest " } else { "" };
-        diagnostics.push(format!(
-            "★ {total_resets} rate limit reset credit{s} available ({qualifier}expires in {cd} · {date_str})"
-        ));
+        diagnostics.push(format!("{head} ({qualifier}expires in {cd} · {date_str})"));
     } else {
-        diagnostics.push(format!("★ {total_resets} rate limit reset credit{s} available"));
+        diagnostics.push(head);
     }
 
     for (idx, grant) in valid_grants.iter().enumerate() {
@@ -6258,6 +6273,33 @@ mod tests {
         assert_eq!(snapshot.availability, Availability::Available);
         assert!(!snapshot.is_exhausted());
         assert!(crate::burn_view(&snapshot).windows.iter().all(|w| !w.model_only()));
+    }
+
+    #[test]
+    fn claude_reset_credits_count_only_full_resets_toward_a_weekly_cap() {
+        // claude.ai, 2026-12-03: one full reset and two that clear the 5h window and Fable's week.
+        let fable = |label: &str| {
+            serde_json::json!({"label": label, "resets_left": 1, "ends_at": "2027-03-09T07:59:00Z",
+                               "clears": ["five_hour", "seven_day_overage_included"]})
+        };
+        let full = serde_json::json!({"label": "One full limit reset (November 2026)", "resets_left": 1,
+            "ends_at": "2026-12-10T22:00:00Z", "clears": ["five_hour", "seven_day", "seven_day_overage_included"]});
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-04T02:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let usage = serde_json::json!({"cedar_ember": {"grants": [fable("one Fable reset"), full, fable("one more Fable reset")]}});
+        let diags = parse_claude_reset_credits(&usage, now);
+        assert_eq!(
+            diags[0],
+            "★ 1 full rate limit reset credit available + 2 partial (earliest expires in 6d 20h · Dec 10)"
+        );
+        assert!(diags[1].contains("clears: Session (5h) · Weekly (7d) · Fable only (7d) — One full limit reset"));
+        assert!(diags[2].contains("clears: Session (5h) · Fable only (7d) — one Fable reset"));
+        // With only Fable resets left, a weekly cap has none to offer: no ★ for the status column.
+        let usage = serde_json::json!({"cedar_ember": {"grants": [fable("a"), fable("b")]}});
+        let diags = parse_claude_reset_credits(&usage, now);
+        assert!(diags[0].starts_with("2 partial rate limit resets available"), "{}", diags[0]);
+        assert!(!diags[0].contains('★') && !diags[0].contains("reset credit"));
     }
 
     #[test]
