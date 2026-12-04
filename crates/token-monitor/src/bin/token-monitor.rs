@@ -1662,7 +1662,7 @@ fn fixtures() -> Vec<ProviderSnapshot> {
             Availability::Exhausted,
             vec![
                 fixture_window(
-                    "G5h",
+                    "Gemini 5h",
                     WindowKind::Session,
                     WindowMetric::Quota,
                     Some(100.0),
@@ -1671,7 +1671,7 @@ fn fixtures() -> Vec<ProviderSnapshot> {
                     Some(18_000_000),
                 ),
                 fixture_window(
-                    "G7d",
+                    "Gemini 7d",
                     WindowKind::Weekly,
                     WindowMetric::Quota,
                     Some(0.1),
@@ -1680,7 +1680,7 @@ fn fixtures() -> Vec<ProviderSnapshot> {
                     Some(158_400_000),
                 ),
                 fixture_window(
-                    "C7d",
+                    "Claude/GPT 7d",
                     WindowKind::Weekly,
                     WindowMetric::Quota,
                     Some(0.0),
@@ -2126,6 +2126,7 @@ fn display_plan(plan: &str) -> String {
         "free" => "Free".into(),
         "plus" => "Plus".into(),
         "pro" | "google ai pro" => "Pro".into(),
+        "google ai pro · trial" => "Pro Trial".into(),
         "go" => "Go".into(),
         "team" | "teams" => "Team".into(),
         "starter" | "starter quota" | "antigravity starter quota" => "Starter".into(),
@@ -2194,15 +2195,17 @@ fn provider_titles_fitted(providers: &[&ProviderSnapshot], show_account: bool, m
         .iter()
         .map(|provider| provider_title_base(provider))
         .collect::<Vec<_>>();
-    let mut counts = HashMap::<String, usize>::new();
-    for base in &bases {
-        *counts.entry(base.clone()).or_default() += 1;
+    // Tag every account of a provider that has several, not only those whose titles collide:
+    // once one AGY account's plan changed, all three lost their tags.
+    let mut counts = HashMap::<&str, usize>::new();
+    for provider in providers {
+        *counts.entry(provider.provider_id.as_str()).or_default() += 1;
     }
     providers
         .iter()
         .zip(bases)
         .map(|(provider, base)| {
-            if counts.get(&base).copied().unwrap_or(0) > 1 {
+            if counts[provider.provider_id.as_str()] > 1 {
                 let name = provider_name(&provider.provider_id);
                 if max_w < 30 {
                     if let Some(short_id) = provider_compact_identity(provider, show_account) {
@@ -4586,8 +4589,19 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
                 let c_5h_capped = is_window_capped(claude_5h);
                 let c_7d_capped = is_window_capped(claude_7d);
                 let c_dim = c_5h_capped || c_7d_capped;
+                // Starter and Pro trial accounts get no Claude/GPT pool at all.
+                let has_claude = claude_5h.is_some() || claude_7d.is_some();
 
-                let is_all_capped = g_dim && c_dim && (!has_argon || a_dim);
+                let is_all_capped = g_dim && (!has_claude || c_dim) && (!has_argon || a_dim);
+                let pool_status = |w5, w7| {
+                    if is_window_capped(w7) {
+                        ("weekly cap", DIM_GREY)
+                    } else if is_window_capped(w5) {
+                        ("5h capped", DIM_GREY)
+                    } else {
+                        ("ready", GREEN)
+                    }
+                };
                 let all_dim = is_all_capped
                     || provider.availability == Availability::AgentBlocked
                     || provider.source_health != SourceHealth::Connected;
@@ -4626,13 +4640,11 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
                 } else {
                     "CLI"
                 };
-                let active_pools_count = (!g_dim as usize) + (!c_dim as usize) + (if has_argon { !a_dim as usize } else { 0 });
-                let total_pools = if has_argon { 3 } else { 2 };
-                let pools_tag = match (active_pools_count, total_pools) {
-                    (3, 3) => "3 pools active",
-                    (2, 3) => "2 pools active",
-                    (2, 2) => "2 pools active",
-                    (1, _) => "1 pool active",
+                let active_pools_count = !g_dim as usize + (has_claude && !c_dim) as usize + (has_argon && !a_dim) as usize;
+                let pools_tag = match active_pools_count {
+                    3 => "3 pools active",
+                    2 => "2 pools active",
+                    1 => "1 pool active",
                     _ => if cols.session >= 16 { "all pools capped" } else { "0 pools active" },
                 };
                 let mut parent_spans = vec![
@@ -4677,14 +4689,15 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
                 } else {
                     Style::default().fg(gemini_color).add_modifier(Modifier::BOLD)
                 };
+                let g_branch = if has_argon || has_claude { "├─" } else { "└─" };
                 let g_pool_label = if cols.provider.saturating_sub(2) < 26 {
-                    "├─ Gemini (Flash/Pro)"
+                    format!("{g_branch} Gemini (Flash/Pro)")
                 } else {
-                    "├─ Gemini Pool (Flash/Pro)"
+                    format!("{g_branch} Gemini Pool (Flash/Pro)")
                 };
                 let mut g_spans = vec![
                     Span::raw("  "),
-                    Span::styled(fit(g_pool_label, cols.provider.saturating_sub(2)), g_title_style),
+                    Span::styled(fit(&g_pool_label, cols.provider.saturating_sub(2)), g_title_style),
                     Span::raw("  "),
                 ];
                 g_spans.extend(format_quota_cell(gemini_5h, cols.bar_width, cols.session, gemini_color, g_dim));
@@ -4693,14 +4706,7 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
                 g_spans.push(Span::raw("  "));
                 g_spans.extend(format_dual_reset(gemini_5h, gemini_7d, cols.reset, now_ms, g_dim));
                 g_spans.push(Span::raw("  "));
-                let g_stat = if g_7d_capped {
-                    ("weekly cap", DIM_GREY)
-                } else if g_5h_capped {
-                    ("5h capped", DIM_GREY)
-                } else {
-                    ("smooth", GREY)
-                };
-                g_spans.push(format_matrix_status(provider, Some(g_stat), cols.status, false, g_dim));
+                g_spans.push(format_matrix_status(provider, Some(pool_status(gemini_5h, gemini_7d)), cols.status, false, g_dim));
                 lines.push(Line::from(g_spans));
 
                 // Sub-row 2: Gemini 4 Argon (when active/present)
@@ -4711,14 +4717,10 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
                     } else {
                         Style::default().fg(argon_color).add_modifier(Modifier::BOLD)
                     };
-                    let a_pool_label = if cols.provider.saturating_sub(2) < 26 {
-                        "├─ Gemini 4 (Argon 1M)"
-                    } else {
-                        "├─ Gemini 4 (Argon 1M)"
-                    };
+                    let a_pool_label = format!("{} Gemini 4 (Argon 1M)", if has_claude { "├─" } else { "└─" });
                     let mut a_spans = vec![
                         Span::raw("  "),
-                        Span::styled(fit(a_pool_label, cols.provider.saturating_sub(2)), a_title_style),
+                        Span::styled(fit(&a_pool_label, cols.provider.saturating_sub(2)), a_title_style),
                         Span::raw("  "),
                     ];
                     a_spans.extend(format_quota_cell(argon_5h, cols.bar_width, cols.session, argon_color, a_dim));
@@ -4727,19 +4729,13 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
                     a_spans.push(Span::raw("  "));
                     a_spans.extend(format_dual_reset(argon_5h, argon_7d, cols.reset, now_ms, a_dim));
                     a_spans.push(Span::raw("  "));
-                    let a_stat = if a_7d_capped {
-                        ("weekly cap", DIM_GREY)
-                    } else if a_5h_capped {
-                        ("5h capped", DIM_GREY)
-                    } else if argon_7d.is_some_and(|w| w.remaining_percent == Some(100.0)) {
-                        ("READY (FULL)", GREEN)
-                    } else {
-                        ("ready", GREEN)
-                    };
-                    a_spans.push(format_matrix_status(provider, Some(a_stat), cols.status, false, a_dim));
+                    a_spans.push(format_matrix_status(provider, Some(pool_status(argon_5h, argon_7d)), cols.status, false, a_dim));
                     lines.push(Line::from(a_spans));
                 }
 
+                if !has_claude {
+                    continue;
+                }
                 // Sub-row 3: Claude / GPT Pool
                 let claude_color = Color::Rgb(217, 119, 87);
                 let c_title_style = if c_dim {
@@ -4763,16 +4759,7 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
                 c_spans.push(Span::raw("  "));
                 c_spans.extend(format_dual_reset(claude_5h, claude_7d, cols.reset, now_ms, c_dim));
                 c_spans.push(Span::raw("  "));
-                let c_stat = if c_7d_capped {
-                    ("weekly cap", DIM_GREY)
-                } else if c_5h_capped {
-                    ("5h capped", DIM_GREY)
-                } else if claude_5h.is_some_and(|w| w.remaining_percent == Some(100.0)) {
-                    ("READY (FULL)", GREEN)
-                } else {
-                    ("ready", GREEN)
-                };
-                c_spans.push(format_matrix_status(provider, Some(c_stat), cols.status, false, c_dim));
+                c_spans.push(format_matrix_status(provider, Some(pool_status(claude_5h, claude_7d)), cols.status, false, c_dim));
                 lines.push(Line::from(c_spans));
                 continue;
             }
@@ -7035,6 +7022,58 @@ mod tests {
         assert_eq!(meter(1.5, 6), "░░░░░░");
         assert_eq!(meter(2.5, 6), "█░░░░░");
         assert_eq!(meter(100.0, 6), "██████");
+    }
+
+    #[test]
+    fn antigravity_accounts_keep_their_tags_and_show_only_their_own_pools() {
+        // 2026-12-03: y…22 turned into a Pro trial without the Claude/GPT pool, and y…21 is on Starter.
+        let window = |label: &str, kind, percent| LimitWindow {
+            currency: None,
+            estimated: false,
+            kind,
+            label: label.into(),
+            metric: WindowMetric::Quota,
+            remaining_amount: None,
+            remaining_percent: Some(percent),
+            reset_text: None,
+            resets_at_ms: Some(500_000_000),
+        };
+        let account = |email: &str, plan: &str, windows| ProviderSnapshot {
+            account_key: format!("antigravity:{email}"),
+            account_label: email.into(),
+            availability: Availability::Available,
+            collected_at_ms: 1000,
+            diagnostics: vec![],
+            hue: 141,
+            plan: plan.into(),
+            provider_id: "antigravity".into(),
+            source: "rpc".into(),
+            source_health: SourceHealth::Connected,
+            windows,
+        };
+        let mut app = App::new(false, false);
+        app.providers = vec![
+            account("xzy9565@gmail.com", "Google AI Pro", vec![
+                window("Gemini 5h", WindowKind::Session, 93.0),
+                window("Gemini 7d", WindowKind::Weekly, 96.0),
+                window("Claude/GPT 5h", WindowKind::Session, 100.0),
+                window("Claude/GPT 7d", WindowKind::Weekly, 100.0),
+            ]),
+            account("youngxia22@gmail.com", "Google AI Pro · Trial", vec![
+                window("Gemini 5h", WindowKind::Session, 100.0),
+                window("Gemini 7d", WindowKind::Weekly, 99.2),
+            ]),
+            account("youngxia21@gmail.com", "Antigravity Starter Quota", vec![
+                window("Gemini 7d", WindowKind::Weekly, 0.0),
+            ]),
+        ];
+        let text = body_lines(&app, 160, 40).iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+        let row = |needle: &str| text.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle} in\n{text}"));
+        assert!(row("Antigravity · Pro · x…65").contains("2 pools active"));
+        assert!(row("Antigravity · Pro Trial · y…22").contains("1 pool active"));
+        assert!(row("Antigravity · Starter · y…21").contains("all capped"), "the only pool is spent");
+        assert_eq!(text.matches("Claude/GPT Pool").count(), 1, "{text}");
+        assert!(!text.contains("AGY ·") && !text.contains("smooth") && !text.contains("READY (FULL)"), "{text}");
     }
 
     #[test]
