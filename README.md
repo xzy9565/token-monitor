@@ -142,6 +142,7 @@ Run the compiled binary directly:
 | **Grok (SuperGrok)** | Subscription | SuperGrok remaining quota percentages |
 | **GitHub Copilot** | Subscription | AI-credit balance in dollars (premium requests on older plans) and monthly reset; signs in through your `gh` login |
 | **OpenDesign** | Subscription | Coding Plan 5h + weekly windows (Go/Plus/Pro/Max); reads the login `npx -y @powerformer/vela-cli login` saves |
+| **Token Harbor** | Subscription | Pass allowance per 7-day period (Agent/Office/Frontier) from the free allowance endpoint; key from `TOKEN_HARBOR_API_KEY` or OpenCode's `tokenharbor` provider |
 | **Modal** | Cloud Credit | Profile allowance ($30/mo), compute spend, cycle resets |
 | **OpenRouter** | Pay-as-you-go | Real-time balance and usage tracking |
 | **DeepSeek** | Pay-as-you-go | Prepaid API balance |

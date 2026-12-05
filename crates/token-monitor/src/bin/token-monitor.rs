@@ -253,6 +253,14 @@ const CREDENTIAL_SPECS: &[CredentialSpec] = &[
         instruction: "Paste the OpenCode API key (or auto-discovered from ~/.local/share/opencode/opencode.db).",
     },
     CredentialSpec {
+        provider_id: "tokenharbor",
+        env_name: "TOKEN_MONITOR_TOKENHARBOR_API_KEY",
+        kind: CredentialKind::ApiKey,
+        url: "tokenharbor.ai",
+        prefix: "",
+        instruction: "Paste the Token Harbor API key (or keep it in OpenCode's tokenharbor provider). Reading the allowance is free.",
+    },
+    CredentialSpec {
         provider_id: "workbuddy",
         env_name: "TOKEN_MONITOR_WORKBUDDY_COOKIE",
         kind: CredentialKind::Cookie,
@@ -3007,6 +3015,7 @@ fn ledger_source(record: &usage::UsageRecord) -> String {
         "opencode_go" => "OpenCode Go".to_owned(),
         "opendesign_go" => "OpenDesign Go".to_owned(),
         "github_copilot" => "Copilot".to_owned(),
+        "tokenharbor" => "Token Harbor".to_owned(),
         other => normalize_client_id(other),
     }
 }
@@ -3083,6 +3092,8 @@ fn client_brand_color(client: &str) -> Color {
         Color::Rgb(245, 175, 45)  // Command Code Gold #F5AF2D
     } else if s.contains("opendesign") {
         provider_brand_color("opendesign")
+    } else if s.contains("token harbor") || s.contains("tokenharbor") {
+        provider_brand_color("tokenharbor")
     } else if s.contains("copilot") {
         provider_brand_color("copilot")
     } else if s.contains("opencode") {
@@ -4051,6 +4062,7 @@ fn provider_brand_color(provider_id: &str) -> Color {
         "vast" | "vastai" => Color::Rgb(255, 140, 50),         // Vast Sunset Orange #FF8C32
         "opencode" => Color::Rgb(118, 153, 254),               // OpenCode v2 Periwinkle Blue #7699FE
         "opendesign" => Color::Rgb(109, 171, 77),              // OpenDesign Leaf #6DAB4D: its sites' lime accent #63FE13 (hue 100°) dimmed to the other rows' brightness; the logo itself is black and silver
+        "tokenharbor" => Color::Rgb(151, 170, 46),              // Token Harbor Olive #97AA2E: its site's lime accent #D9F24A (hue 69°) dimmed to the other rows' brightness; the logo itself is black on paper
         "deepseek" => Color::Rgb(77, 107, 254),                 // DeepSeek Royal Blue #4D6BFE
         "copilot" | "github" => Color::Rgb(184, 112, 255),      // Copilot Purple: GitHub Purple 3 #B870FF (Purple 4 #8534F3 is too dark on a dark terminal)
         "kimi" => Color::Rgb(255, 110, 180),                    // Kimi Pink #FF6EB4
@@ -6924,6 +6936,7 @@ mod tests {
         assert_eq!(source("opencode", "opendesign_go"), "OpenDesign Go");
         assert_eq!(source("opencode", "opencode_go"), "OpenCode Go");
         assert_eq!(source("opencode", "github_copilot"), "Copilot");
+        assert_eq!(source("opencode", "tokenharbor"), "Token Harbor");
         // Every other client bills its own plan, whichever vendor's model a row names.
         assert_eq!(source("cursor", "xai"), "Cursor");
         assert_eq!(source("commandcode", "deepseek"), "Command Code");

@@ -5622,6 +5622,107 @@ pub async fn collect_opendesign(options: &CollectorOptions) -> Vec<ProviderSnaps
     )]
 }
 
+/// The Token Harbor key: from the environment (its docs name `TOKEN_HARBOR_API_KEY`), else from
+/// OpenCode's `tokenharbor` provider, where the user keeps it.
+fn tokenharbor_key() -> Option<String> {
+    env_secret(&["TOKEN_MONITOR_TOKENHARBOR_API_KEY", "TOKEN_HARBOR_API_KEY"]).or_else(|| {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".config")))?;
+        let text = fs::read_to_string(config_dir.join("opencode").join("opencode.json")).ok()?;
+        let config: Value = serde_json::from_str(&text).ok()?;
+        let key = config
+            .pointer("/providers/tokenharbor/settings/apiKey")
+            .or_else(|| config.pointer("/provider/tokenharbor/options/apiKey"))?
+            .as_str()?
+            .trim();
+        // `{env:…}` and `{file:…}` are OpenCode references, not keys.
+        (!key.is_empty() && !key.starts_with('{')).then(|| key.to_owned())
+    })
+}
+
+/// A pass is a dollar allowance per 7-day period, reported only as a whole percent used. The
+/// allowance endpoint is free and doesn't spend it. Without a pass only the free tier is left.
+fn tokenharbor_window(allowance: &Value) -> Option<LimitWindow> {
+    if allowance.get("on_plan").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let used = number(allowance.get("plan_used_pct"))?;
+    Some(LimitWindow {
+        label: "Weekly".into(),
+        kind: WindowKind::Weekly,
+        metric: WindowMetric::Quota,
+        remaining_percent: Some((100.0 - used).clamp(0.0, 100.0)),
+        remaining_amount: None,
+        currency: None,
+        resets_at_ms: allowance
+            .get("reset_at")
+            .and_then(Value::as_str)
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.timestamp_millis()),
+        reset_text: None,
+        estimated: false,
+    })
+}
+
+pub async fn collect_tokenharbor(options: &CollectorOptions) -> Vec<ProviderSnapshot> {
+    const HUE: u8 = 69;
+    if !options.includes("tokenharbor") {
+        return vec![];
+    }
+    let label = || "Token Harbor".to_owned();
+    let Some(token) = tokenharbor_key() else {
+        return vec![unavailable_snapshot(
+            "tokenharbor",
+            "".into(),
+            label(),
+            "api",
+            SourceHealth::Unavailable,
+            "Token Harbor API key not configured",
+            HUE,
+        )];
+    };
+    let Ok(client) = http_client(options.timeout()) else {
+        return vec![];
+    };
+    let key = account_key("tokenharbor", &token);
+    let allowance = match request_bearer_json(
+        &client,
+        "https://tokenharbor.ai/api/cli/free-tier",
+        &token,
+        &[],
+    )
+    .await
+    {
+        Ok(allowance) => allowance,
+        Err((health, detail)) => {
+            return vec![unavailable_snapshot("tokenharbor", key, label(), "api", health, &detail, HUE)];
+        }
+    };
+    let Some(window) = tokenharbor_window(&allowance) else {
+        return vec![unavailable_snapshot(
+            "tokenharbor",
+            key,
+            label(),
+            "api",
+            SourceHealth::Unavailable,
+            "no Token Harbor pass, only the free tier",
+            HUE,
+        )];
+    };
+    let plan = allowance
+        .get("plan_name")
+        .and_then(Value::as_str)
+        .unwrap_or("Pass")
+        .to_owned();
+    let mut snapshot = connected_snapshot("tokenharbor", key, label(), plan, "api", vec![window], HUE);
+    if allowance.get("plan_exhausted").and_then(Value::as_bool) == Some(true) {
+        snapshot.availability = Availability::Exhausted;
+    }
+    vec![snapshot]
+}
+
 pub async fn collect_live_limits(options: &CollectorOptions) -> Vec<ProviderSnapshot> {
     let explicit_selection = options.providers.is_some();
     let (
@@ -5646,6 +5747,7 @@ pub async fn collect_live_limits(options: &CollectorOptions) -> Vec<ProviderSnap
         ollama,
         opencode,
         opendesign,
+        tokenharbor,
     ) = tokio::join!(
         collect_openrouter(options),
         collect_deepseek(options),
@@ -5668,6 +5770,7 @@ pub async fn collect_live_limits(options: &CollectorOptions) -> Vec<ProviderSnap
         collect_ollama(options),
         collect_opencode(options),
         collect_opendesign(options),
+        collect_tokenharbor(options),
     );
     let mut rows = [
         openrouter,
@@ -5691,6 +5794,7 @@ pub async fn collect_live_limits(options: &CollectorOptions) -> Vec<ProviderSnap
         ollama,
         opencode,
         opendesign,
+        tokenharbor,
     ]
     .into_iter()
     .flatten()
@@ -5767,6 +5871,21 @@ mod tests {
         assert_eq!(windows[1].resets_at_ms, Some(1_796_262_042_000));
         let free = serde_json::json!({"codingPlan": {"tier": null, "windows": []}});
         assert!(opendesign_windows(&free).is_empty());
+    }
+
+    #[test]
+    fn tokenharbor_shows_its_pass_week_and_nothing_on_the_free_tier() {
+        // The shape of a live Agent Pass allowance, 2026-12-05.
+        let allowance = serde_json::json!({"plan_name": "Agent Pass", "on_plan": true,
+            "plan_used_pct": 2, "plan_exhausted": false, "req_used": 107, "used_pct": 0,
+            "reset_at": "2026-12-08T16:10:02.367+00:00",
+            "period_started_at": "2026-12-01T16:10:02.367+00:00"});
+        let window = tokenharbor_window(&allowance).unwrap();
+        assert_eq!((window.label.as_str(), window.kind), ("Weekly", WindowKind::Weekly));
+        assert_eq!(window.remaining_percent, Some(98.0));
+        assert_eq!(window.resets_at_ms, Some(1_796_746_202_367));
+        let free = serde_json::json!({"on_plan": false, "used_pct": 40});
+        assert!(tokenharbor_window(&free).is_none());
     }
 
     #[test]

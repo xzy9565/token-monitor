@@ -5,6 +5,7 @@ pub const ALL_PROVIDER_IDS: &[&str] = &[
     "codex",
     "opencode",
     "opendesign",
+    "tokenharbor",
     "cursor",
     "grokbot",
     "antigravity",
@@ -51,6 +52,7 @@ pub const NATIVE_PROVIDER_IDS: &[&str] = &[
     "vast",
     "opencode",
     "opendesign",
+    "tokenharbor",
 ];
 
 pub fn display_name(id: &str) -> &str {
@@ -75,6 +77,7 @@ pub fn display_name(id: &str) -> &str {
         "opendesign" => "OpenDesign",
         "qoder" => "Qoder",
         "thirdparty" => "Third-party",
+        "tokenharbor" => "Token Harbor",
         "trae" => "Trae",
         "vast" => "Vast.ai",
         "volcengine" => "Volcengine",
