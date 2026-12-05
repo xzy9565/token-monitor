@@ -379,6 +379,16 @@ pub fn sort_burn_first(providers: &mut [ProviderSnapshot], now_ms: i64) {
             return capped_order;
         }
 
+        // Pools that would waste money come first, most dollars per day left first; the rest
+        // (on pace, or with no known value) keep the reset order below.
+        let at_risk = |p: &ProviderSnapshot| burn_risk(p, now_ms).map(|r| r.usd_per_day).filter(|v| *v > 0.0);
+        match (at_risk(left), at_risk(right)) {
+            (Some(a), Some(b)) if a != b => return b.total_cmp(&a),
+            (Some(_), None) => return Ordering::Less,
+            (None, Some(_)) => return Ordering::Greater,
+            _ => {}
+        }
+
         let left_deadline = left.earliest_deadline_ms(now_ms);
         let right_deadline = right.earliest_deadline_ms(now_ms);
         match (left_deadline, right_deadline) {
@@ -413,6 +423,65 @@ pub fn burn_view(provider: &ProviderSnapshot) -> Cow<'_, ProviderSnapshot> {
     let mut view = provider.clone();
     view.windows.retain(|w| !w.model_only() && (!agy || is_gemini(w)));
     Cow::Owned(view)
+}
+
+/// What one full period of a plan's allowance is worth, in API-equivalent dollars. The values
+/// come from the user's value ledger (Obsidian "AI Subscription Value Ledger"), except Token
+/// Harbor and OpenDesign, which sell their allowance in dollars. Entries read
+/// `provider[/plan]=usd`, and the first whose provider matches and whose plan part occurs in the
+/// snapshot's plan wins. `TOKEN_MONITOR_POOL_VALUES` puts the user's own entries ahead of these.
+const POOL_VALUES: &str = "claude/max=1060,codex/plus=63,antigravity/trial=44,antigravity/pro=55,\
+    grokbot/pro=89,grok/supergrok=13,opendesign/go=15,\
+    tokenharbor/agent=2.5,tokenharbor/office=8.75,tokenharbor/frontier=45";
+
+pub fn pool_value_usd(provider_id: &str, plan: &str) -> Option<f64> {
+    let custom = std::env::var("TOKEN_MONITOR_POOL_VALUES").unwrap_or_default();
+    let plan = plan.to_ascii_lowercase();
+    custom.split(',').chain(POOL_VALUES.split(',')).find_map(|entry| {
+        let (key, usd) = entry.trim().split_once('=')?;
+        let (id, plan_part) = key.split_once('/').unwrap_or((key, ""));
+        let matches = id.trim().eq_ignore_ascii_case(provider_id)
+            && plan.contains(&plan_part.trim().to_ascii_lowercase());
+        matches.then(|| usd.trim().parse().ok()).flatten()
+    })
+}
+
+/// The dollars of a pool that would expire unused at the current pace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BurnRisk {
+    pub usd: f64,
+    /// Burn First's rank: dollars at risk per day left, the last day counted as a whole one.
+    pub usd_per_day: f64,
+    /// The allowance it was measured on: the monthly one when a plan also has a weekly one.
+    pub window: LimitWindow,
+}
+
+/// Burn First asks which pool would waste the most money if usage kept its pace, not which
+/// resets first: a $2.50 pass that resets an hour earlier must not outrank a neglected Claude or
+/// Gemini week, and a pool that will run out before its reset wastes nothing.
+pub fn burn_risk(provider: &ProviderSnapshot, now_ms: i64) -> Option<BurnRisk> {
+    let view = burn_view(provider);
+    let allowance = |kind| view.windows.iter().find(|w| w.kind == kind && !w.metric.is_credit());
+    // A billing cycle (Cursor, Copilot) is a monthly allowance too.
+    let window = allowance(WindowKind::Monthly)
+        .or_else(|| allowance(WindowKind::Billing))
+        .or_else(|| allowance(WindowKind::Weekly))?;
+    let remaining = window.remaining_percent?;
+    let period_h = if window.kind == WindowKind::Weekly { 7.0 * 24.0 } else { 30.0 * 24.0 };
+    let left_h = (window.resets_at_ms? - now_ms) as f64 / 3_600_000.0;
+    let elapsed_h = period_h - left_h;
+    // ponytail: pace is the period's average so far, which is noise in its first day; read the
+    // snapshot history instead if a pool's pace swings within a period.
+    if left_h <= 0.0 || elapsed_h < 24.0 {
+        return None;
+    }
+    let unused = (remaining - (100.0 - remaining) * left_h / elapsed_h).clamp(0.0, remaining);
+    let usd = unused / 100.0 * pool_value_usd(&provider.provider_id, &provider.plan)?;
+    Some(BurnRisk {
+        usd,
+        usd_per_day: usd / (left_h / 24.0).max(1.0),
+        window: window.clone(),
+    })
 }
 
 /// Merge a fresh collector pass over the last-good snapshot. A transient HTTP
@@ -689,6 +758,34 @@ mod tests {
             ["agy3", "agy1"]
         );
         assert!(!rows[1].is_exhausted(), "agy1's Claude pool is still usable");
+    }
+
+    #[test]
+    fn burn_first_ranks_by_dollars_that_would_expire_not_by_reset_order() {
+        // The Limits tab on 2026-12-05 15:57: remaining shares and hours to each reset.
+        let now = 1_000_000_000_000;
+        let hour = 3_600_000;
+        let weekly = |label: &str, percent, hours_left: i64| {
+            window(label, WindowKind::Weekly, percent, now + hours_left * hour)
+        };
+        let harbor = provider("tokenharbor", "Agent Pass", vec![weekly("Weekly", 98.0, 67)]);
+        let gemini = provider("antigravity", "Google AI Pro", vec![weekly("Gemini 7d", 93.7, 71)]);
+        let claude = provider("claude", "Max", vec![weekly("7d", 27.0, 104)]);
+        let usd = |p: &ProviderSnapshot| burn_risk(p, now).map(|r| (r.usd * 10.0).round() / 10.0);
+        assert_eq!(usd(&harbor), Some(2.4), "nearly all of a $2.50 pass");
+        assert_eq!(usd(&gemini), Some(49.0), "89% of a ~$55 week");
+        assert_eq!(usd(&claude), Some(0.0), "at this pace Claude runs out a day in");
+        let mut rows = vec![claude, harbor, gemini];
+        sort_burn_first(&mut rows, now);
+        assert_eq!(
+            rows.iter().map(|row| row.provider_id.as_str()).collect::<Vec<_>>(),
+            ["antigravity", "tokenharbor", "claude"],
+            "Token Harbor resets first but is worth the least"
+        );
+        let fresh = provider("codex", "Plus", vec![weekly("7d", 99.0, 150)]);
+        assert!(burn_risk(&fresh, now).is_none(), "no pace in a period's first day");
+        assert_eq!(pool_value_usd("antigravity", "Google AI Pro · Trial"), Some(44.0));
+        assert_eq!(pool_value_usd("antigravity", "Antigravity Starter Quota"), None);
     }
 
     #[test]

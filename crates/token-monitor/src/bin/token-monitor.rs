@@ -18,7 +18,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use token_monitor_core::{
-    burn_view, credentials, sort_burn_first, usage, Availability, LimitWindow, ProviderSnapshot, SourceHealth,
+    burn_risk, burn_view, credentials, sort_burn_first, usage, Availability, BurnRisk, LimitWindow, ProviderSnapshot, SourceHealth,
     WindowKind, WindowMetric, EFFECTIVE_EXHAUSTION_PERCENT,
 };
 
@@ -4202,20 +4202,25 @@ fn format_quota_cell(
 
 
 struct BurnRecommendation {
-    provider_title: String,
+    /// Index into the subscriptions passed in: the banner names that row's title, and the row
+    /// shows the 🔥.
+    index: usize,
     remaining_pct: f64,
+    /// Dollars that would expire unused at the current pace (`burn_risk`).
+    at_risk_usd: f64,
     resets_in: String,
-    reset_ms: i64,
 }
 
+/// The pool usable right now that would waste the most money per day left, the rule
+/// `sort_burn_first` ranks by.
 fn find_burn_first_recommendation(providers: &[&ProviderSnapshot], now_ms: i64) -> Option<BurnRecommendation> {
-    let mut candidates: Vec<BurnRecommendation> = Vec::new();
-    for p in providers {
-        if is_wallet_provider(p) {
+    let mut best: Option<(usize, BurnRisk)> = None;
+    for (index, provider) in providers.iter().enumerate() {
+        if is_wallet_provider(provider) {
             continue;
         }
         // AGY burns on its Gemini pool alone, as in `sort_burn_first`.
-        let view = burn_view(p);
+        let view = burn_view(provider);
         let p = view.as_ref();
         // A spent weekly or monthly cap blocks every window, whatever else is left (the rule
         // `sort_burn_first` ranks by).
@@ -4244,28 +4249,19 @@ fn find_burn_first_recommendation(providers: &[&ProviderSnapshot], now_ms: i64) 
         }) {
             continue;
         }
-        for w in &p.windows {
-            if (w.kind == WindowKind::Weekly || w.kind == WindowKind::Monthly || w.label.to_ascii_lowercase().contains("7d"))
-                && !w.metric.is_credit()
-            {
-                if let (Some(pct), Some(reset_ms)) = (w.remaining_percent, w.resets_at_ms) {
-                    if pct > 10.0 && reset_ms > now_ms {
-                        let diff_ms = reset_ms - now_ms;
-                        if diff_ms < 5 * 86400 * 1000 {
-                            candidates.push(BurnRecommendation {
-                                provider_title: provider_title_base(p),
-                                remaining_pct: pct,
-                                resets_in: reset_text(w),
-                                reset_ms,
-                            });
-                        }
-                    }
-                }
-            }
+        let Some(risk) = burn_risk(provider, now_ms).filter(|r| r.usd_per_day > 0.0) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(_, top)| risk.usd_per_day > top.usd_per_day) {
+            best = Some((index, risk));
         }
     }
-    candidates.sort_by_key(|c| c.reset_ms);
-    candidates.into_iter().next()
+    best.map(|(index, risk)| BurnRecommendation {
+        index,
+        remaining_pct: risk.window.remaining_percent.unwrap_or_default(),
+        at_risk_usd: risk.usd,
+        resets_in: reset_text(&risk.window),
+    })
 }
 
 
@@ -4505,11 +4501,15 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
     if !subscriptions.is_empty() {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let burn_rec = find_burn_first_recommendation(&subscriptions, now_ms);
+        let titles = provider_titles_fitted(&subscriptions, app.show_account, cols.provider.saturating_sub(4));
         let banner_text = if let Some(rec) = &burn_rec {
+            let title = &titles[rec.index];
+            let usd = rec.at_risk_usd;
+            let usd = if usd >= 10.0 { format!("≈${usd:.0}") } else { format!("≈${usd:.1}") };
             if width >= 115 {
-                format!("── AI SUBSCRIPTIONS & ROLLING RATE-LIMITS ── 🔥 Burn First: {} ({}% left, resets in {}) ", rec.provider_title, rec.remaining_pct as u32, rec.resets_in)
+                format!("── AI SUBSCRIPTIONS & ROLLING RATE-LIMITS ── 🔥 Burn First: {title} ({}% left, {usd} would expire in {}) ", rec.remaining_pct as u32, rec.resets_in)
             } else {
-                format!("── AI SUBSCRIPTIONS ── 🔥 Burn First: {} ({}%, ↻ {}) ", rec.provider_title, rec.remaining_pct as u32, rec.resets_in)
+                format!("── AI SUBSCRIPTIONS ── 🔥 Burn First: {title} ({usd}, ↻ {}) ", rec.resets_in)
             }
         } else {
             if width >= 115 {
@@ -4550,9 +4550,8 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
             Style::default().fg(DIM_GREY),
         )));
 
-        let titles = provider_titles_fitted(&subscriptions, app.show_account, cols.provider.saturating_sub(4));
-
         for (s_idx, provider) in subscriptions.iter().enumerate() {
+            let is_burn_first = burn_rec.as_ref().is_some_and(|b| b.index == s_idx);
             let pid = provider.provider_id.to_ascii_lowercase();
 
             // Antigravity Special Multi-Pool Rendering
@@ -4691,7 +4690,7 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
                 } else {
                     ("ready", GREEN)
                 };
-                parent_spans.push(format_matrix_status(provider, Some(parent_status), cols.status, false, all_dim));
+                parent_spans.push(format_matrix_status(provider, Some(parent_status), cols.status, is_burn_first, all_dim));
                 lines.push(Line::from(parent_spans));
 
                 // Sub-row 1: Gemini Pool
@@ -4840,7 +4839,7 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
                 } else {
                     None
                 };
-                row.push(format_matrix_status(provider, status_override, cols.status, false, is_dimmed));
+                row.push(format_matrix_status(provider, status_override, cols.status, is_burn_first, is_dimmed));
                 lines.push(Line::from(row));
                 continue;
             }
@@ -4926,7 +4925,6 @@ fn limits_matrix_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>>
             row.extend(format_dual_reset(session_w, cycle_w, cols.reset, now_ms, is_dimmed));
             row.push(Span::raw("  "));
 
-            let is_burn_first = burn_rec.as_ref().is_some_and(|b| b.provider_title.as_str() == display_name.as_str());
             let status_override = if is_monthly_capped && provider.availability == Availability::Available {
                 Some(("monthly cap", RED))
             } else if is_session_capped && provider.availability == Availability::Available {
@@ -7607,6 +7605,50 @@ mod tests {
     }
 
     #[test]
+    fn burn_first_banner_names_the_account_and_the_dollars_at_risk() {
+        // 2026-12-05: Token Harbor's $2.50 pass resets first, x…65's Gemini week is worth ~$55.
+        let now = chrono::Utc::now().timestamp_millis();
+        let weekly = |label: &str, percent, hours: i64| LimitWindow {
+            currency: None,
+            estimated: false,
+            kind: WindowKind::Weekly,
+            label: label.into(),
+            metric: WindowMetric::Quota,
+            remaining_amount: None,
+            remaining_percent: Some(percent),
+            reset_text: None,
+            resets_at_ms: Some(now + hours * 3_600_000),
+        };
+        let row = |id: &str, account: &str, plan: &str, windows| ProviderSnapshot {
+            account_key: format!("{id}:{account}"),
+            account_label: account.into(),
+            availability: Availability::Available,
+            collected_at_ms: now,
+            diagnostics: vec![],
+            hue: 141,
+            plan: plan.into(),
+            provider_id: id.into(),
+            source: "api".into(),
+            source_health: SourceHealth::Connected,
+            windows,
+        };
+        let mut app = App::new(false, false);
+        app.providers = vec![
+            row("tokenharbor", "Token Harbor", "Agent Pass", vec![weekly("Weekly", 98.0, 67)]),
+            row("antigravity", "youngxia22@gmail.com", "Google AI Pro · Trial", vec![weekly("Gemini 7d", 84.9, 71)]),
+            row("antigravity", "xzy9565@gmail.com", "Google AI Pro", vec![weekly("Gemini 7d", 93.7, 71)]),
+        ];
+        let text = body_lines(&app, 160, 40).iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+        let line = |needle: &str| text.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle} in\n{text}"));
+        assert!(
+            line("Burn First").contains("Antigravity · Pro · x…65 (93% left, ≈$49 would expire in 2d"),
+            "{text}"
+        );
+        assert!(line("● Antigravity · Pro · x…65").contains("🔥 BURN FIRST"), "{text}");
+        assert!(!line("Token Harbor · Agent Pass").contains("BURN FIRST"), "{text}");
+    }
+
+    #[test]
     fn burn_first_header_ignores_antigravity_claude_pool() {
         let now = 1_000;
         let day = 86_400_000;
@@ -7696,12 +7738,14 @@ mod tests {
             ],
         );
         assert!(find_burn_first_recommendation(&[&commandcode], now).is_none());
-        let codex = provider(
-            "codex",
-            vec![window("Weekly", WindowKind::Weekly, 50.0, now + 4 * day)],
-        );
+        // A Codex week barely touched three days in: most of it would expire.
+        let codex = ProviderSnapshot {
+            plan: "Plus".into(),
+            ..provider("codex", vec![window("Weekly", WindowKind::Weekly, 90.0, now + 4 * day)])
+        };
         let pick = find_burn_first_recommendation(&[&opencode, &codex], now).unwrap();
-        assert_eq!(pick.remaining_pct, 50.0);
+        assert_eq!((pick.index, pick.remaining_pct), (1, 90.0));
+        assert!(pick.at_risk_usd > 40.0, "{}", pick.at_risk_usd);
     }
 
     #[test]

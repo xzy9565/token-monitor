@@ -41,7 +41,7 @@ This causes **Subscription Fragmentation**:
 
 ### 🔥 1. "Burn-First" Rate-Limit Scheduler & Quota Governor
 Instead of just reporting static numbers, `token-monitor` acts as an active resource governor that ranks subscriptions by urgency:
-- **Urgency-Ranked Burn Sequence**: Compares rolling session deadlines (5h) against durable weekly cycle resets (7d) and suggests which quota to burn first before it resets unused.
+- **Waste-Ranked Burn Sequence**: Projects each weekly or monthly allowance to its reset at the period's pace so far, prices what would be left unused at the plan's API-equivalent value, and suggests the pool losing the most dollars per day left (`≈$49 would expire in 2d 22h`). A small pass that resets first no longer outranks a neglected large plan, and a pool on pace to run out is never suggested. Override or add plan values with `TOKEN_MONITOR_POOL_VALUES="provider[/plan]=usd,…"` (e.g. `codex/plus=63,antigravity/trial=44`).
 - **Banked Reset Credits Radar**: Discovers banked OpenAI Codex rate-limit reset credits, tracks individual expiration countdowns (e.g., `expires in 1d 8h`), and alerts you to full-reset availability before tokens expire.
 - **Session-Capped Cooldown Demotion**: Distinguishes between short 5-hour rolling limits and 7-day ceilings. Accounts on 5-hour cooldown are dynamically deprioritized below active ones—ensuring the top suggestion is always immediately usable right now.
 - **Dual-Track & Gatekeeper Detection**: Separates in-house models (Cursor Auto models, Grok Bot sandbox) from third-party API allowance pools ($20 cap), while inspecting local IDE logs to detect silent agent limit blocks.
