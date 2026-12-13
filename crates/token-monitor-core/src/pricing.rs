@@ -503,7 +503,7 @@ fn vendor_hints(id: &str) -> Option<Vec<Option<&str>>> {
         "qwen" | "alibaba" | "dashscope" => vec![Some("dashscope"), Some("alibaba"), Some("qwen")],
         "deepseek" => vec![Some("deepseek")],
         "xai" | "grok" => vec![Some("xai"), Some("grok")],
-        "meta" | "llama" => vec![Some("meta"), Some("llama")],
+        "meta" | "llama" | "muse" => vec![Some("meta"), Some("llama")],
         _ => return None,
     })
 }
@@ -1070,6 +1070,26 @@ mod tests {
         let quote = engine.quote(&rec);
         assert_eq!(quote.status, PricingStatus::Partial, "{:?}", quote.warnings);
         assert!((quote.value_usd.unwrap() - 0.14).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_muse_model_outside_metas_own_cli_is_priced_under_meta() {
+        // Cursor's rows and Muse CLI rows without a provider (live, 2026-12-13) name the model
+        // only; its price is listed under `meta/`, and Models.dev's entry has none.
+        let wonder = tokscale_core::pricing::ModelPricing {
+            input_cost_per_token: Some(4e-6),
+            output_cost_per_token: Some(20e-6),
+            ..Default::default()
+        };
+        let litellm = HashMap::from([("meta/muse-wonder-1.0".to_owned(), wonder)]);
+        let engine = PricingEngine::from_datasets(litellm, HashMap::new());
+        let mut rec = record("cursor", "muse-wonder-1.0-max");
+        rec.provider_id = "cursor".into();
+        rec.tokens = UsageTokens { input: 1_000_000, ..Default::default() };
+        let quote = engine.quote(&rec);
+        // `-max` is Wonder's top effort: the base model's price, flagged as borrowed.
+        assert_eq!(quote.status, PricingStatus::Partial, "{:?}", quote.warnings);
+        assert!((quote.value_usd.unwrap() - 4.0).abs() < 1e-9);
     }
 }
 
