@@ -13,7 +13,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 // Modal/Vast CLIs can take several seconds to cold-start their Python/runtime
 // layer. Keep the deadline generous enough for a real refresh while the TUI
@@ -2889,128 +2888,6 @@ pub async fn collect_antigravity(options: &CollectorOptions) -> Vec<ProviderSnap
     }
 }
 
-async fn grok_rpc_billing(options: &CollectorOptions) -> Result<Value, String> {
-    let command = std::env::var("GROK_CLI_PATH").unwrap_or_else(|_| "grok".into());
-    let mut process = tokio::process::Command::new(command);
-    process
-        .args(["agent", "stdio"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let mut child = process
-        .spawn()
-        .map_err(|_| "Grok CLI unavailable".to_owned())?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Grok CLI stdin unavailable".to_owned())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Grok CLI stdout unavailable".to_owned())?;
-    let mut reader = tokio::io::BufReader::new(stdout).lines();
-    stdin
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1\",\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false}}}\n")
-        .await
-        .map_err(|_| "Grok CLI initialize failed".to_owned())?;
-    stdin
-        .flush()
-        .await
-        .map_err(|_| "Grok CLI initialize failed".to_owned())?;
-    let mut initialized = false;
-    loop {
-        let line = tokio::time::timeout(options.timeout(), reader.next_line())
-            .await
-            .map_err(|_| "Grok RPC timeout".to_owned())?
-            .map_err(|_| "Grok RPC read failed".to_owned())?
-            .ok_or_else(|| "Grok RPC exited before billing response".to_owned())?;
-        let message = serde_json::from_str::<Value>(&line)
-            .map_err(|_| "Grok RPC returned invalid JSON".to_owned())?;
-        if message.get("error").is_some() {
-            return Err("Grok RPC rejected request".to_owned());
-        }
-        let id = message.get("id").and_then(Value::as_i64);
-        if id == Some(1) && !initialized {
-            initialized = true;
-            stdin
-                .write_all(
-                    b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x.ai/billing\",\"params\":{}}\n",
-                )
-                .await
-                .map_err(|_| "Grok CLI billing request failed".to_owned())?;
-            stdin
-                .flush()
-                .await
-                .map_err(|_| "Grok CLI billing request failed".to_owned())?;
-        } else if id == Some(2) {
-            let result = message.get("result").cloned().unwrap_or(Value::Null);
-            let _ = child.kill().await;
-            return if result.is_object() {
-                Ok(result)
-            } else {
-                Err("Grok billing response missing result".to_owned())
-            };
-        }
-    }
-}
-
-fn grok_billing_window(payload: &Value) -> Option<LimitWindow> {
-    let config = payload
-        .get("config")
-        .filter(|value| value.is_object())
-        .unwrap_or(payload);
-    let used_percent = number(
-        config
-            .get("creditUsagePercent")
-            .or_else(|| config.get("credit_usage_percent")),
-    )
-    .or_else(|| {
-        number(
-            config
-                .get("usedPercent")
-                .or_else(|| config.get("used_percent")),
-        )
-    });
-    let reset = config
-        .get("currentPeriod")
-        .or_else(|| config.get("current_period"))
-        .and_then(|period| {
-            period
-                .get("end")
-                .or_else(|| period.get("billingPeriodEnd"))
-                .or_else(|| period.get("billing_period_end"))
-        })
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    if let Some(used) = used_percent {
-        return Some(LimitWindow {
-            label: "Weekly".into(),
-            kind: WindowKind::Weekly,
-            metric: WindowMetric::Quota,
-            remaining_percent: Some((100.0 - used).clamp(0.0, 100.0)),
-            remaining_amount: None,
-            currency: None,
-            resets_at_ms: None,
-            reset_text: reset,
-            estimated: false,
-        });
-    }
-    let limit = number(config.get("monthlyLimit"));
-    let used = number(config.get("used").or_else(|| config.get("totalUsed"))).unwrap_or(0.0);
-    limit.filter(|value| *value > 0.0).map(|limit| LimitWindow {
-        label: "Monthly".into(),
-        kind: WindowKind::Monthly,
-        metric: WindowMetric::Quota,
-        remaining_percent: Some(((limit - used).max(0.0) / limit * 100.0).clamp(0.0, 100.0)),
-        remaining_amount: None,
-        currency: None,
-        resets_at_ms: None,
-        reset_text: reset,
-        estimated: false,
-    })
-}
-
 fn grok_auth_identity() -> Option<String> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let value = fs::read_to_string(home.join(".grok/auth.json"))
@@ -3258,15 +3135,10 @@ pub async fn collect_grok(options: &CollectorOptions) -> Vec<ProviderSnapshot> {
         return vec![];
     }
     let email = grok_auth_identity().unwrap_or_else(|| "SuperGrok".into());
-    let rpc_result = grok_rpc_billing(options).await.and_then(|payload| {
-        grok_billing_window(&payload).ok_or_else(|| "Grok billing response has no quota".to_owned())
-    });
-    let result = match rpc_result {
-        Ok(window) => Ok(window),
-        Err(_) => match grok_auth_token() {
-            Some(token) => grok_web_billing(options, &token).await,
-            None => Err("Grok credentials not configured".to_owned()),
-        },
+    // The Grok CLI's `x.ai/billing` RPC is gone ("Method not found", 2026-12-13), so the web RPC is the only source.
+    let result = match grok_auth_token() {
+        Some(token) => grok_web_billing(options, &token).await,
+        None => Err("Grok credentials not configured".to_owned()),
     };
     match result {
         Ok(window) => vec![connected_snapshot(
@@ -3282,7 +3154,7 @@ pub async fn collect_grok(options: &CollectorOptions) -> Vec<ProviderSnapshot> {
             "grok",
             account_key("grok", &email),
             email,
-            "rpc",
+            "web",
             SourceHealth::Unavailable,
             &detail,
             75,
@@ -6186,13 +6058,6 @@ mod tests {
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].pid, 123);
         assert_eq!(servers[0].csrf_token, "secret");
-    }
-
-    #[test]
-    fn grok_billing_percent_becomes_remaining_quota() {
-        let window = grok_billing_window(&serde_json::json!({"creditUsagePercent": 25.0})).unwrap();
-        assert_eq!(window.remaining_percent, Some(75.0));
-        assert_eq!(window.kind, WindowKind::Weekly);
     }
 
     #[test]
