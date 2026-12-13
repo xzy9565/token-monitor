@@ -3200,7 +3200,9 @@ fn parse_grok_grpc_billing(bytes: &[u8]) -> Option<LimitWindow> {
         .filter(|(_, millis, _)| *millis > now)
         .min_by_key(|(_, millis, _)| *millis)
         .map(|(_, millis, _)| millis);
-    let used = percent?;
+    // proto3 drops a float equal to 0, so a billing period without the usage field is a week
+    // nobody has touched since its reset (live on 2026-12-12).
+    let used = percent.or(reset.map(|_| 0.0))?;
     Some(LimitWindow {
         label: "Weekly".into(),
         kind: WindowKind::Weekly,
@@ -5871,6 +5873,38 @@ mod tests {
         assert_eq!(windows[1].resets_at_ms, Some(1_796_262_042_000));
         let free = serde_json::json!({"codingPlan": {"tier": null, "windows": []}});
         assert!(opendesign_windows(&free).is_empty());
+    }
+
+    #[test]
+    fn grok_web_billing_reads_a_week_with_no_usage_yet_as_full() {
+        // The live shape on 2026-12-12, right after the reset: field 1 holds the period
+        // (5.1 = end, unix seconds) and the f32 usage at 1.1, which proto3 omits at 0.
+        fn frame(used: Option<f32>, end: u64) -> Vec<u8> {
+            let mut period = vec![0x08];
+            let mut v = end;
+            while v >= 0x80 {
+                period.push(v as u8 | 0x80);
+                v >>= 7;
+            }
+            period.push(v as u8);
+            let mut config = vec![];
+            if let Some(used) = used {
+                config.push(0x0d);
+                config.extend(used.to_le_bytes());
+            }
+            config.extend([0x2a, period.len() as u8]);
+            config.extend(&period);
+            let mut bytes = vec![0, 0, 0, 0, config.len() as u8 + 2, 0x0a, config.len() as u8];
+            bytes.extend(&config);
+            bytes
+        }
+        let end = (now_ms() / 1000 + 7 * 86_400) as u64;
+        let week = parse_grok_grpc_billing(&frame(None, end)).expect("an untouched week");
+        assert_eq!(week.remaining_percent, Some(100.0));
+        assert_eq!(week.resets_at_ms, Some(end as i64 * 1000));
+        let used = parse_grok_grpc_billing(&frame(Some(79.0), end)).unwrap();
+        assert_eq!(used.remaining_percent, Some(21.0));
+        assert!(parse_grok_grpc_billing(&[0, 0, 0, 0, 0]).is_none());
     }
 
     #[test]
