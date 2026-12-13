@@ -4419,6 +4419,14 @@ fn format_matrix_status(
             Style::default().fg(Color::Rgb(245, 175, 45)).add_modifier(Modifier::BOLD),
         );
     }
+    // A failed refresh keeps the last reading, dimmed. "ready" there read as live: on 2026-12-13 Grok's
+    // gray row said ready at last week's 21% while the real week was untouched.
+    if override_text.is_none()
+        && provider.availability == Availability::Available
+        && provider.source_health == SourceHealth::Stale
+    {
+        return Span::styled(fit("stale", col_width), Style::default().fg(YELLOW).add_modifier(Modifier::BOLD));
+    }
     if let Some((text, color)) = override_text {
         let mut style = Style::default().fg(if dimmed { DIM_GREY } else { color });
         if dimmed || color == DIM_GREY {
@@ -7773,5 +7781,28 @@ mod tests {
 
         let status_span = format_matrix_status(&snapshot, None, 20, false, false);
         assert_eq!(status_span.content.trim(), "ready");
+    }
+
+    #[test]
+    fn a_row_kept_from_a_failed_refresh_says_stale_not_ready() {
+        let mut snapshot = ProviderSnapshot {
+            account_key: "grok:user".into(),
+            account_label: "SuperGrok".into(),
+            availability: Availability::Available,
+            collected_at_ms: 1000,
+            diagnostics: vec!["Could not parse Grok web billing usage".into()],
+            hue: 0,
+            plan: "SuperGrok".into(),
+            provider_id: "grok".into(),
+            source: "web".into(),
+            source_health: SourceHealth::Stale,
+            windows: vec![],
+        };
+        assert_eq!(format_matrix_status(&snapshot, None, 20, false, true).content.trim(), "stale");
+        // A cap the row already names keeps its own label.
+        let capped = format_matrix_status(&snapshot, Some(("weekly cap", DIM_GREY)), 20, false, true);
+        assert_eq!(capped.content.trim(), "weekly cap");
+        snapshot.source_health = SourceHealth::Connected;
+        assert_eq!(format_matrix_status(&snapshot, None, 20, false, false).content.trim(), "ready");
     }
 }
