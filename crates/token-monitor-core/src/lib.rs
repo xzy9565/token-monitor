@@ -430,8 +430,9 @@ pub fn burn_view(provider: &ProviderSnapshot) -> Cow<'_, ProviderSnapshot> {
 /// Harbor and OpenDesign, which sell their allowance in dollars. Entries read
 /// `provider[/plan]=usd`, and the first whose provider matches and whose plan part occurs in the
 /// snapshot's plan wins. `TOKEN_MONITOR_POOL_VALUES` puts the user's own entries ahead of these.
+/// Cursor's is its own-model pool, the "Cursor Models" window Burn First measures.
 const POOL_VALUES: &str = "claude/max=1060,codex/plus=63,antigravity/trial=44,antigravity/pro=55,\
-    grokbot/pro=89,grok/supergrok=13,opendesign/go=15,\
+    grokbot/pro=89,grok/supergrok=13,opendesign/go=15,cursor/pro=450,\
     tokenharbor/agent=2.5,tokenharbor/office=8.75,tokenharbor/frontier=45";
 
 pub fn pool_value_usd(provider_id: &str, plan: &str) -> Option<f64> {
