@@ -457,12 +457,14 @@ pub fn canonical_model_candidates(model: &str, provider: &str) -> Vec<String> {
         }
     }
 
-    // 5. Vendor defaults
+    // 5. Vendor defaults. LiteLLM lists a Gemini model still in early access as `-eap`
+    // (`gemini-4-helium-eap`, 2026-12-19).
     let prov = provider.to_ascii_lowercase();
     if prov == "google" || prov == "gemini" {
         for v in candidates.clone() {
             if !v.ends_with("-preview") {
                 add_candidate(format!("{v}-preview"), &mut candidates, &mut seen);
+                add_candidate(format!("{v}-eap"), &mut candidates, &mut seen);
             }
         }
     } else if prov == "anthropic" || prov == "claude" {
@@ -1090,6 +1092,25 @@ mod tests {
         // `-max` is Wonder's top effort: the base model's price, flagged as borrowed.
         assert_eq!(quote.status, PricingStatus::Partial, "{:?}", quote.warnings);
         assert!((quote.value_usd.unwrap() - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_gemini_model_in_early_access_takes_its_eap_price() {
+        // AGY logs `gemini-4-helium`, which LiteLLM lists only as `-eap` (live, 2026-12-19); the
+        // exact name exists only at resellers, which never count as exact.
+        let helium = tokscale_core::pricing::ModelPricing {
+            input_cost_per_token: Some(1.5e-6),
+            output_cost_per_token: Some(7.5e-6),
+            ..Default::default()
+        };
+        let litellm = HashMap::from([("gemini/gemini-4-helium-eap".to_owned(), helium)]);
+        let engine = PricingEngine::from_datasets(litellm, HashMap::new());
+        let mut rec = record("antigravity", "gemini-4-helium");
+        rec.provider_id = "google".into();
+        rec.tokens = UsageTokens { input: 1_000_000, ..Default::default() };
+        let quote = engine.quote(&rec);
+        assert_eq!(quote.status, PricingStatus::Partial, "{:?}", quote.warnings);
+        assert!((quote.value_usd.unwrap() - 1.5).abs() < 1e-9);
     }
 }
 
