@@ -16,7 +16,7 @@ use crate::pricing::{PriceQuote, PricingEngine, PricingStatus};
 /// scroll a full-screen TUI, and turning it off prints them.
 pub use tokscale_core::tui_signal::set_tui_active;
 
-pub const TOKSCALE_REVISION: &str = "b265e836c58f085f50a836525aa60b8d45bd8d57";
+pub const TOKSCALE_REVISION: &str = "1e125b0e9d70f4314745a43aa0a621dba2d489a6";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
