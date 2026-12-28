@@ -6334,13 +6334,16 @@ async fn main() -> io::Result<()> {
                 .map(|value| value.to_ascii_lowercase())
                 .collect()
         });
-        let providers = token_monitor_core::collectors::collect_live_limits(
+        let mut providers = token_monitor_core::collectors::collect_live_limits(
             &token_monitor_core::collectors::CollectorOptions {
                 providers,
                 ..Default::default()
             },
         )
         .await;
+        if args.providers.is_none() {
+            providers.retain(ProviderSnapshot::visible_by_default);
+        }
         let app = App::from_providers(providers, args.no_color, args.show_account);
         if let Ok(storage) = token_monitor_core::storage::Storage::open_default() {
             let _ = storage.save_provider_snapshots(&app.providers);

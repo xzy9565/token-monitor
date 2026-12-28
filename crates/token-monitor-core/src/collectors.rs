@@ -4319,13 +4319,18 @@ pub async fn collect_copilot(options: &CollectorOptions) -> Vec<ProviderSnapshot
         }
     }
     if windows.is_empty() {
+        let sku = payload.get("access_type_sku").and_then(Value::as_str);
         return vec![unavailable_snapshot(
             "copilot",
             account_key("copilot", &token),
             "Copilot".into(),
             "api",
             SourceHealth::Unavailable,
-            "Copilot response has no usable quota",
+            if sku == Some("subscription_ended") {
+                "Copilot subscription ended"
+            } else {
+                "Copilot response has no usable quota"
+            },
             75,
         )];
     }
@@ -5714,8 +5719,9 @@ pub async fn collect_live_limits(options: &CollectorOptions) -> Vec<ProviderSnap
     if explicit_selection {
         rows
     } else {
+        // Merging needs to see an ended plan, or it takes the missing row for a failed refresh.
         rows.into_iter()
-            .filter(ProviderSnapshot::visible_by_default)
+            .filter(|row| row.visible_by_default() || row.plan_ended())
             .collect()
     }
 }

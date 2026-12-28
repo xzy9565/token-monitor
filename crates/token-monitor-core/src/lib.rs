@@ -319,6 +319,15 @@ impl ProviderSnapshot {
             || self.plan.to_ascii_lowercase().contains("pay-as-you-go")
     }
 
+    /// Whether the provider answered that the account has no plan. That ends the row; missing
+    /// credentials or a failed request only make its last reading stale.
+    pub fn plan_ended(&self) -> bool {
+        let diagnostics = self.diagnostics.join(" ").to_ascii_lowercase();
+        ["no coding plan", "不存在coding plan", "subscription ended"]
+            .iter()
+            .any(|marker| diagnostics.contains(marker))
+    }
+
     /// Whether this row represents a configured/observed source rather than a
     /// collector's empty "not configured" placeholder. The default TUI hides
     /// the latter; explicit `--providers` and `--providers all` still expose
@@ -336,14 +345,12 @@ impl ProviderSnapshot {
             "oauth credentials not found",
             "cli unavailable",
             "no modal profile",
-            "no coding plan",
-            "不存在coding plan",
             "quota response has no windows",
             "has no windows",
         ]
         .iter()
         .any(|marker| diagnostics.contains(marker));
-        if not_configured {
+        if not_configured || self.plan_ended() {
             return false;
         }
         if self.provider_id.eq_ignore_ascii_case("zai") && self.windows.is_empty() {
@@ -579,6 +586,7 @@ pub fn merge_provider_snapshots(
         }
     }
 
+    merged.retain(|row| !row.plan_ended());
     merged
 }
 
@@ -871,6 +879,30 @@ mod tests {
         assert_eq!(merged[0].source_health, SourceHealth::Stale);
         assert_eq!(merged[0].windows.len(), 1);
         assert_eq!(merged[0].diagnostics, vec!["HTTP 429"]);
+    }
+
+    #[test]
+    fn an_ended_plan_drops_its_row_while_missing_credentials_keep_it() {
+        // Live on 2026-12-28: OpenDesign's and Copilot's plans had ended, and both rows still
+        // showed their last reading as stale.
+        let week = || vec![window("Weekly", WindowKind::Weekly, 100.0, 5_000)];
+        let previous = ["opendesign", "copilot", "claude"].map(|id| provider(id, "Go", week()));
+        let answer = |id: &str, detail: &str| {
+            let mut row = provider(id, "", vec![]);
+            row.source_health = SourceHealth::Unavailable;
+            row.diagnostics = vec![detail.into()];
+            row
+        };
+        let fresh = [
+            answer("opendesign", "no coding plan"),
+            answer("copilot", "Copilot subscription ended"),
+            answer("claude", "Claude OAuth credentials not found"),
+        ];
+        // What `collect_live_limits` hands over by default.
+        let fresh = fresh.into_iter().filter(|p| p.visible_by_default() || p.plan_ended()).collect();
+        let merged = merge_provider_snapshots(&previous, fresh);
+        let rows: Vec<_> = merged.iter().map(|p| (p.provider_id.as_str(), p.source_health)).collect();
+        assert_eq!(rows, [("claude", SourceHealth::Stale)]);
     }
 
     #[test]
