@@ -2888,32 +2888,24 @@ pub async fn collect_antigravity(options: &CollectorOptions) -> Vec<ProviderSnap
     }
 }
 
-fn grok_auth_identity() -> Option<String> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let value = fs::read_to_string(home.join(".grok/auth.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())?;
-    value.as_object()?.values().find_map(|entry| {
-        entry
-            .get("email")
-            .and_then(Value::as_str)
-            .filter(|email| !email.trim().is_empty())
-            .map(str::to_owned)
-    })
+/// The X account's login in Grok's auth.json. Since Grok Build 2 the file can also hold the Cursor
+/// account's, whose usage the Cursor row shows.
+fn grok_login(auth: &Value) -> Option<&Value> {
+    auth.as_object()?
+        .iter()
+        .find_map(|(scope, login)| (!scope.starts_with("cursor::")).then_some(login))
 }
 
-fn grok_auth_token() -> Option<String> {
+fn grok_auth_field(name: &str) -> Option<String> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let value = fs::read_to_string(home.join(".grok/auth.json"))
+    let auth = fs::read_to_string(home.join(".grok/auth.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())?;
-    value.as_object()?.values().find_map(|entry| {
-        entry
-            .get("key")
-            .and_then(Value::as_str)
-            .filter(|key| !key.trim().is_empty())
-            .map(str::to_owned)
-    })
+    grok_login(&auth)?
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
 }
 
 #[derive(Default)]
@@ -3134,9 +3126,9 @@ pub async fn collect_grok(options: &CollectorOptions) -> Vec<ProviderSnapshot> {
     if !options.includes("grok") {
         return vec![];
     }
-    let email = grok_auth_identity().unwrap_or_else(|| "SuperGrok".into());
+    let email = grok_auth_field("email").unwrap_or_else(|| "SuperGrok".into());
     // The Grok CLI's `x.ai/billing` RPC is gone ("Method not found", 2026-12-13), so the web RPC is the only source.
-    let result = match grok_auth_token() {
+    let result = match grok_auth_field("key") {
         Some(token) => grok_web_billing(options, &token).await,
         None => Err("Grok credentials not configured".to_owned()),
     };
@@ -5751,6 +5743,14 @@ mod tests {
         assert_eq!(windows[1].resets_at_ms, Some(1_796_262_042_000));
         let free = serde_json::json!({"codingPlan": {"tier": null, "windows": []}});
         assert!(opendesign_windows(&free).is_empty());
+    }
+
+    #[test]
+    fn grok_login_is_the_x_account_never_cursors() {
+        let cursor = serde_json::json!({"cursor::session": {"key": "c"}});
+        assert_eq!(grok_login(&cursor), None, "no X login: no Grok row");
+        let both = serde_json::json!({"cursor::session": {"key": "c"}, "https://auth.x.ai::id": {"key": "x"}});
+        assert_eq!(grok_login(&both), Some(&serde_json::json!({"key": "x"})));
     }
 
     #[test]
